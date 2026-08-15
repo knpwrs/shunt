@@ -3,6 +3,7 @@ use std::io;
 use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 
 use crate::{
+    process::ProcessTracker,
     session::{Session, ViewportSize},
     ui::{HitTarget, contains},
 };
@@ -56,6 +57,7 @@ pub(crate) struct App {
     pub(crate) active_tab: usize,
     next_tab_number: usize,
     should_quit: bool,
+    processes: ProcessTracker,
 }
 
 impl App {
@@ -65,6 +67,7 @@ impl App {
             active_tab: 0,
             next_tab_number: 1,
             should_quit: false,
+            processes: ProcessTracker::new(),
         };
         app.add_tab(size)?;
         Ok(app)
@@ -99,6 +102,34 @@ impl App {
         for tab in &self.tabs {
             for session in &tab.sessions {
                 let _ = session.resize(size);
+            }
+        }
+    }
+
+    pub(crate) fn refresh_process_icons(&mut self) {
+        #[cfg(windows)]
+        self.processes.set_roots(
+            self.tabs
+                .iter()
+                .flat_map(|tab| &tab.sessions)
+                .filter_map(Session::root_process_id)
+                .collect(),
+        );
+        if !self.processes.refresh() {
+            return;
+        }
+        let processes = &self.processes;
+        for session in self.tabs.iter_mut().flat_map(|tab| &mut tab.sessions) {
+            #[cfg(unix)]
+            let application = session
+                .foreground_process_group()
+                .and_then(|group| processes.application_in_group(group));
+            #[cfg(not(unix))]
+            let application = session
+                .root_process_id()
+                .and_then(|root| processes.application_below(root));
+            if let Some(application) = application {
+                session.update_application(application);
             }
         }
     }

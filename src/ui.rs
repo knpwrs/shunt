@@ -23,9 +23,6 @@ const TEXT: Color = Color::Rgb(218, 224, 232);
 const MUTED: Color = Color::Rgb(105, 116, 132);
 const DANGER: Color = Color::Rgb(205, 112, 105);
 
-// nf-cod-terminal. Nerd Fonts renders this as the rail's session glyph.
-const TERMINAL_ICON: &str = "";
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum HitTarget {
     Tab { index: usize, area: Rect },
@@ -206,7 +203,7 @@ fn render_rail(frame: &mut Frame<'_>, app: &App, area: Rect) -> Vec<HitTarget> {
         let item_area = Rect::new(area.x, y, area.width, RAIL_ITEM_HEIGHT);
         let active = tab.active_session == Some(index);
         let foreground = if session.is_finished() { MUTED } else { TEXT };
-        render_rail_item(frame, item_area, TERMINAL_ICON, foreground, active);
+        render_rail_item(frame, item_area, session.icon(), foreground, active);
         targets.push(HitTarget::Session {
             index,
             area: item_area,

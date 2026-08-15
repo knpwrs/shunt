@@ -1,5 +1,11 @@
+#[cfg(target_os = "ios")]
+compile_error!("Shunt does not support iOS");
+
 mod app;
+mod icons;
 mod input;
+mod nerd_font;
+mod process;
 mod session;
 mod ui;
 
@@ -62,6 +68,7 @@ fn run(terminal: &mut DefaultTerminal, shutdown: &AtomicBool) -> io::Result<()> 
         if app.should_quit() {
             break;
         }
+        app.refresh_process_icons();
         let mut hit_targets = Vec::new();
         terminal.draw(|frame| {
             hit_targets = ui::render(frame, &app);

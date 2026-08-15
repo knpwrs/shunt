@@ -12,6 +12,7 @@ use std::{
     time::Duration,
 };
 
+use crate::icons;
 use parking_lot::RwLock;
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
@@ -94,7 +95,11 @@ impl TerminalCallbacks {
 pub(crate) struct Session {
     pub(crate) parser: Arc<RwLock<vt100::Parser<TerminalCallbacks>>>,
     pub(crate) label: String,
+    icon: &'static str,
+    application: String,
     master: Box<dyn MasterPty + Send>,
+    #[cfg(not(unix))]
+    root_process_id: Option<u32>,
     #[cfg(unix)]
     session_leader: Option<libc::pid_t>,
     sender: SyncSender<Vec<u8>>,
@@ -123,8 +128,9 @@ impl Session {
             .slave
             .spawn_command(command)
             .map_err(|error| io::Error::other(error.to_string()))?;
+        let root_process_id = child.process_id();
         #[cfg(unix)]
-        let session_leader = child.process_id().map(|pid| pid as libc::pid_t);
+        let session_leader = root_process_id.map(|pid| pid as libc::pid_t);
         let killer = child.clone_killer();
         drop(pair.slave);
         let exited = Arc::new(AtomicBool::new(false));
@@ -178,10 +184,17 @@ impl Session {
             Err(_) => unusable_after_wait.store(true, Ordering::Release),
         });
 
+        let label = default_shell_name();
+        let icon = icons::for_process(&label);
+
         Ok(Self {
             parser,
-            label: default_shell_name(),
+            label: label.clone(),
+            icon,
+            application: label,
             master: pair.master,
+            #[cfg(not(unix))]
+            root_process_id,
             #[cfg(unix)]
             session_leader,
             sender: input_sender,
@@ -237,6 +250,30 @@ impl Session {
 
     pub(crate) fn bracketed_paste(&self) -> bool {
         self.parser.read().screen().bracketed_paste()
+    }
+
+    pub(crate) const fn icon(&self) -> &'static str {
+        self.icon
+    }
+
+    pub(crate) fn update_application(&mut self, application: &str) {
+        if self.application != application {
+            self.icon = icons::for_process(application);
+            application.clone_into(&mut self.application);
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn foreground_process_group(&self) -> Option<u32> {
+        self.master
+            .process_group_leader()
+            .or(self.session_leader)
+            .and_then(|process_id| u32::try_from(process_id).ok())
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) const fn root_process_id(&self) -> Option<u32> {
+        self.root_process_id
     }
 
     #[cfg(test)]
