@@ -202,8 +202,13 @@ fn render_rail(frame: &mut Frame<'_>, app: &App, area: Rect) -> Vec<HitTarget> {
     {
         let item_area = Rect::new(area.x, y, area.width, RAIL_ITEM_HEIGHT);
         let active = tab.active_session == Some(index);
-        let foreground = if session.is_finished() { MUTED } else { TEXT };
-        render_rail_item(frame, item_area, session.icon(), foreground, active);
+        let icon = session.icon();
+        let foreground = if session.is_finished() {
+            MUTED
+        } else {
+            icon.color
+        };
+        render_rail_item(frame, item_area, icon.glyph, foreground, active);
         targets.push(HitTarget::Session {
             index,
             area: item_area,
@@ -267,6 +272,7 @@ fn render_rail_item(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::{Terminal, backend::TestBackend};
 
     #[test]
     fn viewport_reserves_bottom_bar_and_right_rail() {
@@ -283,5 +289,21 @@ mod tests {
         assert!(contains(area, 6, 8));
         assert!(!contains(area, 7, 8));
         assert!(!contains(area, 6, 9));
+    }
+
+    #[test]
+    fn rail_item_renders_the_process_color() {
+        let color = Color::Rgb(255, 212, 59);
+        let backend = TestBackend::new(5, 3);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        let rendered = terminal
+            .draw(|frame| render_rail_item(frame, frame.area(), "P", color, false))
+            .unwrap();
+        let glyph = &rendered.buffer[(2, 1)];
+
+        assert_eq!(glyph.symbol(), "P");
+        assert_eq!(glyph.fg, color);
+        assert_eq!(glyph.bg, RAIL);
     }
 }

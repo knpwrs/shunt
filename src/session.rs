@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use crate::icons;
+use crate::icons::{self, ProcessIcon};
 use parking_lot::RwLock;
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
@@ -95,7 +95,7 @@ impl TerminalCallbacks {
 pub(crate) struct Session {
     pub(crate) parser: Arc<RwLock<vt100::Parser<TerminalCallbacks>>>,
     pub(crate) label: String,
-    icon: &'static str,
+    icon: ProcessIcon,
     application: String,
     master: Box<dyn MasterPty + Send>,
     #[cfg(not(unix))]
@@ -252,7 +252,7 @@ impl Session {
         self.parser.read().screen().bracketed_paste()
     }
 
-    pub(crate) const fn icon(&self) -> &'static str {
+    pub(crate) const fn icon(&self) -> ProcessIcon {
         self.icon
     }
 

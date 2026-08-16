@@ -1,16 +1,29 @@
 use std::path::Path;
 
+use ratatui::style::Color;
+
 use crate::nerd_font;
 
 pub(crate) const FALLBACK: &str = "\u{ea85}";
+pub(crate) const DEFAULT_COLOR: Color = Color::Rgb(184, 192, 204);
 
-pub(crate) fn for_process(process: &str) -> &'static str {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ProcessIcon {
+    pub(crate) glyph: &'static str,
+    pub(crate) color: Color,
+}
+
+pub(crate) fn for_process(process: &str) -> ProcessIcon {
     let key = process_key(process);
-    alias_name(&key)
+    let glyph = alias_name(&key)
         .or_else(|| versioned_alias_name(&key))
         .and_then(nerd_font::by_name)
         .or_else(|| nerd_font::by_application_key(&key))
-        .unwrap_or(FALLBACK)
+        .unwrap_or(FALLBACK);
+    ProcessIcon {
+        glyph,
+        color: color_for_process(&key),
+    }
 }
 
 fn process_key(process: &str) -> String {
@@ -103,17 +116,21 @@ fn alias_name(process: &str) -> Option<&'static str> {
     })
 }
 
-fn versioned_alias_name(process: &str) -> Option<&'static str> {
-    const VERSIONED_APPLICATIONS: &[(&str, &str)] = &[
-        ("python", "dev-python"),
-        ("ruby", "dev-ruby"),
-        ("perl", "dev-perl"),
-        ("php", "dev-php"),
-        ("lua", "dev-lua"),
-        ("java", "dev-java"),
-        ("node", "dev-nodejs_small"),
-    ];
+const VERSIONED_APPLICATIONS: &[(&str, &str)] = &[
+    ("python", "dev-python"),
+    ("ruby", "dev-ruby"),
+    ("perl", "dev-perl"),
+    ("php", "dev-php"),
+    ("lua", "dev-lua"),
+    ("java", "dev-java"),
+    ("node", "dev-nodejs_small"),
+];
 
+fn versioned_alias_name(process: &str) -> Option<&'static str> {
+    versioned_application(process).map(|(_, glyph)| glyph)
+}
+
+fn versioned_application(process: &str) -> Option<(&'static str, &'static str)> {
     VERSIONED_APPLICATIONS
         .iter()
         .find(|(application, _)| {
@@ -121,57 +138,136 @@ fn versioned_alias_name(process: &str) -> Option<&'static str> {
                 !version.is_empty() && version.chars().all(|character| character.is_ascii_digit())
             })
         })
-        .map(|(_, glyph)| *glyph)
+        .copied()
+}
+
+fn color_for_process(process: &str) -> Color {
+    let process = versioned_application(process)
+        .map(|(application, _)| application)
+        .unwrap_or(process);
+    match process {
+        "bash" => Color::Rgb(78, 170, 37),
+        "zsh" => Color::Rgb(116, 156, 205),
+        "fish" => Color::Rgb(79, 190, 187),
+        "pwsh" | "powershell" => Color::Rgb(83, 145, 254),
+        "cmd" => Color::Rgb(204, 210, 220),
+        "sh" | "dash" | "ksh" | "nu" | "nushell" | "xonsh" => Color::Rgb(148, 163, 184),
+
+        "vi" | "vim" | "kak" | "kakoune" => Color::Rgb(1, 152, 51),
+        "nvim" | "neovim" => Color::Rgb(87, 171, 90),
+        "emacs" => Color::Rgb(147, 100, 200),
+        "nano" => Color::Rgb(61, 174, 233),
+        "hx" | "helix" => Color::Rgb(196, 167, 231),
+
+        "python" | "python3" | "ipython" => Color::Rgb(255, 212, 59),
+        "node" | "nodejs" => Color::Rgb(104, 160, 99),
+        "bun" => Color::Rgb(251, 240, 223),
+        "deno" => Color::Rgb(210, 215, 222),
+        "ruby" | "irb" => Color::Rgb(204, 52, 45),
+        "perl" => Color::Rgb(57, 97, 155),
+        "php" => Color::Rgb(137, 147, 190),
+        "lua" => Color::Rgb(81, 103, 197),
+        "julia" => Color::Rgb(149, 88, 178),
+        "java" | "jshell" => Color::Rgb(232, 73, 45),
+        "cargo" | "rustc" | "rustup" => Color::Rgb(222, 108, 58),
+        "cplusplus" | "gplusplus" | "clangplusplus" => Color::Rgb(0, 122, 204),
+        "go" => Color::Rgb(0, 173, 216),
+        "ghci" => Color::Rgb(155, 114, 207),
+        "dotnet" => Color::Rgb(137, 90, 246),
+        "elixir" | "iex" => Color::Rgb(149, 93, 165),
+        "erl" => Color::Rgb(180, 20, 60),
+        "racket" => Color::Rgb(190, 49, 68),
+        "swift" => Color::Rgb(240, 81, 56),
+
+        "git" | "lazygit" | "gitui" | "tig" | "jj" => Color::Rgb(240, 80, 50),
+        "gh" => Color::Rgb(220, 225, 232),
+        "docker" => Color::Rgb(36, 150, 237),
+        "podman" => Color::Rgb(137, 101, 203),
+        "kubectl" | "k9s" => Color::Rgb(50, 108, 229),
+        "terraform" | "tofu" => Color::Rgb(132, 90, 223),
+        "aws" => Color::Rgb(255, 153, 0),
+        "gcloud" => Color::Rgb(66, 133, 244),
+        "az" => Color::Rgb(0, 120, 212),
+        "ansible" => Color::Rgb(238, 0, 0),
+
+        "psql" | "postgres" => Color::Rgb(51, 103, 145),
+        "mysql" => Color::Rgb(68, 121, 161),
+        "sqlite3" => Color::Rgb(0, 120, 170),
+        "rediscli" | "redisserver" => Color::Rgb(220, 60, 50),
+        "mongo" | "mongosh" => Color::Rgb(77, 179, 61),
+
+        "tmux" => Color::Rgb(30, 180, 80),
+        "ssh" | "mosh" => Color::Rgb(86, 170, 160),
+        "curl" | "wget" => Color::Rgb(80, 160, 220),
+        "make" | "cmake" => Color::Rgb(90, 145, 200),
+        "jq" => Color::Rgb(238, 200, 76),
+        "rg" | "ripgrep" | "fd" | "fzf" => Color::Rgb(86, 182, 194),
+        "zoxide" => Color::Rgb(129, 204, 157),
+        "starship" => Color::Rgb(192, 153, 255),
+        "ranger" | "yazi" | "lf" | "mc" => Color::Rgb(230, 176, 68),
+        "ncdu" | "top" | "htop" | "btop" => Color::Rgb(99, 192, 112),
+        "man" | "less" => Color::Rgb(205, 180, 125),
+        "sleep" => Color::Rgb(127, 156, 255),
+        "npm" => Color::Rgb(203, 56, 55),
+        "yarn" => Color::Rgb(44, 142, 187),
+        "pnpm" => Color::Rgb(244, 145, 55),
+        _ => DEFAULT_COLOR,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn glyph(process: &str) -> &'static str {
+        for_process(process).glyph
+    }
+
     #[test]
     fn aliases_shells_editors_and_terminal_tools() {
-        assert_eq!(for_process("zsh"), nerd_font::by_name("dev-zsh").unwrap());
+        assert_eq!(glyph("zsh"), nerd_font::by_name("dev-zsh").unwrap());
         assert_eq!(
-            for_process("/usr/local/bin/nvim"),
+            glyph("/usr/local/bin/nvim"),
             nerd_font::by_name("dev-neovim").unwrap()
         );
-        assert_eq!(
-            for_process("redis-cli"),
-            nerd_font::by_name("dev-redis").unwrap()
-        );
+        assert_eq!(glyph("redis-cli"), nerd_font::by_name("dev-redis").unwrap());
     }
 
     #[test]
     fn versioned_and_punctuation_bearing_executables_resolve() {
         assert_eq!(
-            for_process("python3.12"),
+            glyph("python3.12"),
             nerd_font::by_name("dev-python").unwrap()
         );
+        assert_eq!(glyph("c++"), nerd_font::by_name("dev-cplusplus").unwrap());
+        assert_eq!(glyph("g++"), nerd_font::by_name("dev-cplusplus").unwrap());
         assert_eq!(
-            for_process("c++"),
-            nerd_font::by_name("dev-cplusplus").unwrap()
-        );
-        assert_eq!(
-            for_process("g++"),
-            nerd_font::by_name("dev-cplusplus").unwrap()
-        );
-        assert_eq!(
-            for_process("clang++"),
+            glyph("clang++"),
             nerd_font::by_name("dev-cplusplus").unwrap()
         );
     }
 
     #[test]
-    fn catalog_suffixes_cover_unaliased_applications() {
-        assert_eq!(
-            for_process("ansible"),
-            nerd_font::by_name("dev-ansible").unwrap()
-        );
+    fn brand_colors_follow_process_families() {
+        assert_eq!(for_process("python3.12").color, Color::Rgb(255, 212, 59));
+        assert_eq!(for_process("nvim").color, Color::Rgb(87, 171, 90));
+        assert_eq!(for_process("git").color, Color::Rgb(240, 80, 50));
+        assert_eq!(for_process("docker").color, Color::Rgb(36, 150, 237));
+        assert_eq!(for_process("redis-cli").color, Color::Rgb(220, 60, 50));
     }
 
     #[test]
-    fn unknown_processes_use_the_terminal_fallback() {
-        assert_eq!(for_process("a-tool-without-a-nerd-font-glyph"), FALLBACK);
+    fn catalog_suffixes_use_curated_colors_when_available() {
+        let icon = for_process("ansible");
+        assert_eq!(icon.glyph, nerd_font::by_name("dev-ansible").unwrap());
+        assert_eq!(icon.color, Color::Rgb(238, 0, 0));
+    }
+
+    #[test]
+    fn unknown_processes_use_neutral_terminal_treatment() {
+        let icon = for_process("a-tool-without-a-nerd-font-glyph");
+        assert_eq!(icon.glyph, FALLBACK);
+        assert_eq!(icon.color, DEFAULT_COLOR);
     }
 
     #[test]
