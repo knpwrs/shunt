@@ -55,7 +55,7 @@ fn alias_name(process: &str) -> Option<&'static str> {
         "sh" | "dash" | "ksh" | "nu" | "nushell" | "xonsh" => "cod-terminal",
 
         "vi" | "vim" | "kak" | "kakoune" => "dev-vim",
-        "nvim" | "neovim" => "dev-neovim",
+        "nvim" | "neovim" => "custom-neovim",
         "emacs" => "dev-emacs",
         "nano" => "dev-nano",
         "hx" | "helix" => "cod-terminal",
@@ -228,7 +228,7 @@ mod tests {
         assert_eq!(glyph("zsh"), nerd_font::by_name("dev-zsh").unwrap());
         assert_eq!(
             glyph("/usr/local/bin/nvim"),
-            nerd_font::by_name("dev-neovim").unwrap()
+            nerd_font::by_name("custom-neovim").unwrap()
         );
         assert_eq!(glyph("redis-cli"), nerd_font::by_name("dev-redis").unwrap());
     }
