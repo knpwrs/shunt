@@ -4,7 +4,7 @@ use ratatui::style::Color;
 
 use crate::nerd_font;
 
-pub(crate) const FALLBACK: &str = "\u{ea85}";
+pub(crate) const FALLBACK: &str = "\u{e795}";
 pub(crate) const DEFAULT_COLOR: Color = Color::Rgb(184, 192, 204);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -15,9 +15,9 @@ pub(crate) struct ProcessIcon {
 
 pub(crate) fn for_process(process: &str) -> ProcessIcon {
     let key = process_key(process);
-    let glyph = alias_name(&key)
-        .or_else(|| versioned_alias_name(&key))
-        .and_then(nerd_font::by_name)
+    let glyph = alias_key(&key)
+        .or_else(|| versioned_alias_key(&key))
+        .and_then(nerd_font::by_application_key)
         .or_else(|| nerd_font::by_application_key(&key))
         .unwrap_or(FALLBACK);
     ProcessIcon {
@@ -45,89 +45,89 @@ fn process_key(process: &str) -> String {
     key
 }
 
-fn alias_name(process: &str) -> Option<&'static str> {
+fn alias_key(process: &str) -> Option<&'static str> {
     Some(match process {
-        "bash" => "dev-bash",
-        "zsh" => "dev-zsh",
-        "fish" => "md-fish",
-        "pwsh" | "powershell" => "dev-powershell",
-        "cmd" => "cod-terminal_cmd",
-        "sh" | "dash" | "ksh" | "nu" | "nushell" | "xonsh" => "cod-terminal",
+        "bash" => "bash",
+        "zsh" => "zsh",
+        "fish" => "fish",
+        "pwsh" | "powershell" => "powershell",
+        "cmd" => "terminalcmd",
+        "sh" | "dash" | "ksh" | "nu" | "nushell" | "xonsh" => "terminal",
 
-        "vi" | "vim" | "kak" | "kakoune" => "dev-vim",
-        "nvim" | "neovim" => "custom-neovim",
-        "emacs" => "dev-emacs",
-        "nano" => "dev-nano",
-        "hx" | "helix" => "cod-terminal",
+        "vi" | "vim" | "kak" | "kakoune" => "vim",
+        "nvim" | "neovim" => "neovim",
+        "emacs" => "emacs",
+        "nano" => "nano",
+        "hx" | "helix" => "terminal",
 
-        "python" | "python3" | "ipython" => "dev-python",
-        "node" | "nodejs" => "dev-nodejs_small",
-        "bun" => "dev-bun",
-        "deno" => "dev-denojs",
-        "ruby" | "irb" => "dev-ruby",
-        "perl" => "dev-perl",
-        "php" => "dev-php",
-        "lua" => "dev-lua",
-        "julia" => "dev-julia",
-        "java" | "jshell" => "dev-java",
-        "cargo" | "rustc" | "rustup" => "dev-rust",
-        "cplusplus" | "gplusplus" | "clangplusplus" => "dev-cplusplus",
-        "go" => "dev-go",
-        "ghci" => "dev-haskell",
-        "dotnet" => "dev-dotnetcore",
-        "elixir" | "iex" => "dev-elixir",
-        "erl" => "dev-erlang",
-        "racket" => "dev-racket",
-        "swift" => "dev-swift",
+        "python" | "python3" | "ipython" => "python",
+        "node" | "nodejs" => "nodejssmall",
+        "bun" => "bun",
+        "deno" => "denojs",
+        "ruby" | "irb" => "ruby",
+        "perl" => "perl",
+        "php" => "php",
+        "lua" => "lua",
+        "julia" => "julia",
+        "java" | "jshell" => "java",
+        "cargo" | "rustc" | "rustup" => "rust",
+        "cplusplus" | "gplusplus" | "clangplusplus" => "cplusplus",
+        "go" => "go",
+        "ghci" => "haskell",
+        "dotnet" => "dotnetcore",
+        "elixir" | "iex" => "elixir",
+        "erl" => "erlang",
+        "racket" => "racket",
+        "swift" => "swift",
 
-        "git" | "lazygit" | "gitui" | "tig" | "jj" => "dev-git",
-        "gh" => "dev-github",
-        "docker" => "dev-docker",
-        "podman" => "dev-podman",
-        "kubectl" | "k9s" => "dev-kubernetes",
-        "terraform" | "tofu" => "dev-terraform",
-        "aws" => "dev-aws",
-        "gcloud" => "md-google_cloud",
-        "az" => "dev-azure",
+        "git" | "lazygit" | "gitui" | "tig" | "jj" => "git",
+        "gh" => "github",
+        "docker" => "docker",
+        "podman" => "podman",
+        "kubectl" | "k9s" => "kubernetes",
+        "terraform" | "tofu" => "terraform",
+        "aws" => "aws",
+        "gcloud" => "googlecloud",
+        "az" => "azure",
 
-        "psql" | "postgres" => "dev-postgresql",
-        "mysql" => "dev-mysql",
-        "sqlite3" => "dev-sqlite",
-        "rediscli" | "redisserver" => "dev-redis",
-        "mongo" | "mongosh" => "dev-mongodb",
+        "psql" | "postgres" => "postgresql",
+        "mysql" => "mysql",
+        "sqlite3" => "sqlite",
+        "rediscli" | "redisserver" => "redis",
+        "mongo" | "mongosh" => "mongodb",
 
-        "tmux" => "dev-tmux",
-        "ssh" | "mosh" => "dev-ssh",
-        "curl" | "wget" => "md-cloud_download",
-        "make" => "seti-makefile",
-        "cmake" => "dev-cmake",
-        "jq" => "dev-json",
-        "rg" | "ripgrep" | "fd" => "cod-search",
-        "fzf" => "cod-search_fuzzy",
-        "zoxide" => "md-folder_sync",
-        "starship" => "cod-sparkle",
-        "ranger" | "yazi" | "lf" | "mc" => "md-folder",
-        "ncdu" => "md-chart_donut",
-        "man" => "md-book_open_page_variant",
-        "less" => "md-file_document_outline",
-        "top" | "htop" | "btop" => "md-monitor_eye",
-        "sleep" => "md-sleep",
+        "tmux" => "tmux",
+        "ssh" | "mosh" => "ssh",
+        "curl" | "wget" => "clouddownload",
+        "make" => "makefile",
+        "cmake" => "cmake",
+        "jq" => "json",
+        "rg" | "ripgrep" | "fd" => "search",
+        "fzf" => "searchfuzzy",
+        "zoxide" => "foldersync",
+        "starship" => "sparkle",
+        "ranger" | "yazi" | "lf" | "mc" => "folder",
+        "ncdu" => "chartdonut",
+        "man" => "bookopenpage",
+        "less" => "filedocument",
+        "top" | "htop" | "btop" => "monitoreye",
+        "sleep" => "sleep",
         _ => return None,
     })
 }
 
 const VERSIONED_APPLICATIONS: &[(&str, &str)] = &[
-    ("python", "dev-python"),
-    ("ruby", "dev-ruby"),
-    ("perl", "dev-perl"),
-    ("php", "dev-php"),
-    ("lua", "dev-lua"),
-    ("java", "dev-java"),
-    ("node", "dev-nodejs_small"),
+    ("python", "python"),
+    ("ruby", "ruby"),
+    ("perl", "perl"),
+    ("php", "php"),
+    ("lua", "lua"),
+    ("java", "java"),
+    ("node", "nodejssmall"),
 ];
 
-fn versioned_alias_name(process: &str) -> Option<&'static str> {
-    versioned_application(process).map(|(_, glyph)| glyph)
+fn versioned_alias_key(process: &str) -> Option<&'static str> {
+    versioned_application(process).map(|(_, application)| application)
 }
 
 fn versioned_application(process: &str) -> Option<(&'static str, &'static str)> {
@@ -224,20 +224,37 @@ mod tests {
     }
 
     #[test]
-    fn aliases_shells_editors_and_terminal_tools() {
-        assert_eq!(glyph("zsh"), nerd_font::by_name("dev-zsh").unwrap());
+    fn aliases_use_the_solidest_available_variants() {
+        assert_eq!(glyph("zsh"), nerd_font::by_name("custom-zsh").unwrap());
         assert_eq!(
             glyph("/usr/local/bin/nvim"),
-            nerd_font::by_name("custom-neovim").unwrap()
+            nerd_font::by_name("linux-neovim").unwrap()
+        );
+        assert_eq!(glyph("sh"), nerd_font::by_name("dev-terminal").unwrap());
+        assert_eq!(
+            glyph("starship"),
+            nerd_font::by_name("oct-sparkle_fill").unwrap()
+        );
+        assert_eq!(
+            glyph("less"),
+            nerd_font::by_name("md-file_document").unwrap()
         );
         assert_eq!(glyph("redis-cli"), nerd_font::by_name("dev-redis").unwrap());
+    }
+
+    #[test]
+    fn catalog_outline_keys_resolve_to_the_solid_variant() {
+        assert_eq!(
+            glyph("file-document-outline"),
+            nerd_font::by_name("md-file_document").unwrap()
+        );
     }
 
     #[test]
     fn versioned_and_punctuation_bearing_executables_resolve() {
         assert_eq!(
             glyph("python3.12"),
-            nerd_font::by_name("dev-python").unwrap()
+            nerd_font::by_name("fae-python").unwrap()
         );
         assert_eq!(glyph("c++"), nerd_font::by_name("dev-cplusplus").unwrap());
         assert_eq!(glyph("g++"), nerd_font::by_name("dev-cplusplus").unwrap());
@@ -274,7 +291,7 @@ mod tests {
     fn generated_catalog_contains_every_source_glyph() {
         assert_eq!(nerd_font::glyph_count(), 10_995);
         assert!(nerd_font::glyph_names_are_strictly_sorted());
-        assert_eq!(nerd_font::by_name("cod-terminal"), Some(FALLBACK));
+        assert_eq!(nerd_font::by_name("dev-terminal"), Some(FALLBACK));
         assert!(nerd_font::by_name("weather-windy").is_some());
     }
 }
