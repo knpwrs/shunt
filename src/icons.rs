@@ -48,7 +48,7 @@ fn process_key(process: &str) -> String {
 fn alias_key(process: &str) -> Option<&'static str> {
     Some(match process {
         "bash" => "bash",
-        "zsh" => "zsh",
+        "zsh" => "shell",
         "fish" => "fish",
         "pwsh" | "powershell" => "powershell",
         "cmd" => "terminalcmd",
@@ -225,7 +225,6 @@ mod tests {
 
     #[test]
     fn aliases_use_the_solidest_available_variants() {
-        assert_eq!(glyph("zsh"), nerd_font::by_name("custom-zsh").unwrap());
         assert_eq!(
             glyph("/usr/local/bin/nvim"),
             nerd_font::by_name("linux-neovim").unwrap()
@@ -240,6 +239,11 @@ mod tests {
             nerd_font::by_name("md-file_document").unwrap()
         );
         assert_eq!(glyph("redis-cli"), nerd_font::by_name("dev-redis").unwrap());
+    }
+
+    #[test]
+    fn zsh_uses_a_legacy_compatible_shell_glyph() {
+        assert_eq!(glyph("zsh"), nerd_font::by_name("seti-shell").unwrap());
     }
 
     #[test]
