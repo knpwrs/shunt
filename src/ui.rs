@@ -19,6 +19,8 @@ const CHROME: Color = Color::Rgb(20, 24, 31);
 const RAIL: Color = Color::Rgb(29, 35, 45);
 const ACTIVE: Color = Color::Rgb(119, 158, 201);
 const ACTIVE_SURFACE: Color = Color::Rgb(39, 50, 64);
+const DRAG: Color = Color::Rgb(230, 183, 92);
+const DRAG_SURFACE: Color = Color::Rgb(65, 55, 36);
 const TEXT: Color = Color::Rgb(218, 224, 232);
 const MUTED: Color = Color::Rgb(105, 116, 132);
 const DANGER: Color = Color::Rgb(205, 112, 105);
@@ -130,7 +132,13 @@ fn render_tabs(frame: &mut Frame<'_>, app: &App, area: Rect) -> Vec<HitTarget> {
         }
         let tab_area = Rect::new(x, area.y, width, area.height);
         let selected = index == app.active_tab;
-        let style = if selected {
+        let dragging = app.dragged_tab_index() == Some(index);
+        let style = if dragging {
+            Style::new()
+                .fg(CANVAS)
+                .bg(DRAG)
+                .add_modifier(Modifier::BOLD)
+        } else if selected {
             Style::new()
                 .fg(CHROME)
                 .bg(ACTIVE)
@@ -202,13 +210,14 @@ fn render_rail(frame: &mut Frame<'_>, app: &App, area: Rect) -> Vec<HitTarget> {
     {
         let item_area = Rect::new(area.x, y, area.width, RAIL_ITEM_HEIGHT);
         let active = tab.active_session == Some(index);
+        let dragging = app.dragged_session_index() == Some(index);
         let icon = session.icon();
         let foreground = if session.is_finished() {
             MUTED
         } else {
             icon.color
         };
-        render_rail_item(frame, item_area, icon.glyph, foreground, active);
+        render_rail_item(frame, item_area, icon.glyph, foreground, active, dragging);
         targets.push(HitTarget::Session {
             index,
             area: item_area,
@@ -218,7 +227,7 @@ fn render_rail(frame: &mut Frame<'_>, app: &App, area: Rect) -> Vec<HitTarget> {
 
     if y.saturating_add(RAIL_ITEM_HEIGHT) <= area.bottom().saturating_sub(RAIL_ITEM_HEIGHT) {
         let plus_area = Rect::new(area.x, y, area.width, RAIL_ITEM_HEIGHT);
-        render_rail_item(frame, plus_area, "+", ACTIVE, false);
+        render_rail_item(frame, plus_area, "+", ACTIVE, false, false);
         targets.push(HitTarget::NewSession { area: plus_area });
     }
 
@@ -229,7 +238,7 @@ fn render_rail(frame: &mut Frame<'_>, app: &App, area: Rect) -> Vec<HitTarget> {
             area.width,
             RAIL_ITEM_HEIGHT,
         );
-        render_rail_item(frame, quit_area, "×", DANGER, false);
+        render_rail_item(frame, quit_area, "×", DANGER, false, false);
         targets.push(HitTarget::Quit { area: quit_area });
     }
     targets.push(HitTarget::SessionRail { area });
@@ -243,14 +252,25 @@ fn render_rail_item(
     glyph: &'static str,
     foreground: Color,
     active: bool,
+    dragging: bool,
 ) {
-    let background = if active { ACTIVE_SURFACE } else { RAIL };
+    let background = if dragging {
+        DRAG_SURFACE
+    } else if active {
+        ACTIVE_SURFACE
+    } else {
+        RAIL
+    };
     frame.render_widget(Block::new().style(Style::new().bg(background)), area);
 
-    if active && area.width > 0 {
+    if (active || dragging) && area.width > 0 {
         let marker = Rect::new(area.x, area.y, 1, area.height);
+        let marker_color = if dragging { DRAG } else { ACTIVE };
         frame.render_widget(
-            Paragraph::new(Span::styled("▌", Style::new().fg(ACTIVE).bg(background))),
+            Paragraph::new(Span::styled(
+                "▌",
+                Style::new().fg(marker_color).bg(background),
+            )),
             marker,
         );
     }
@@ -298,12 +318,29 @@ mod tests {
         let mut terminal = Terminal::new(backend).unwrap();
 
         let rendered = terminal
-            .draw(|frame| render_rail_item(frame, frame.area(), "P", color, false))
+            .draw(|frame| render_rail_item(frame, frame.area(), "P", color, false, false))
             .unwrap();
         let glyph = &rendered.buffer[(2, 1)];
 
         assert_eq!(glyph.symbol(), "P");
         assert_eq!(glyph.fg, color);
         assert_eq!(glyph.bg, RAIL);
+    }
+
+    #[test]
+    fn dragged_rail_item_uses_grabbed_surface() {
+        let backend = TestBackend::new(5, 3);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        let rendered = terminal
+            .draw(|frame| render_rail_item(frame, frame.area(), "P", TEXT, true, true))
+            .unwrap();
+        let marker = &rendered.buffer[(0, 0)];
+        let glyph = &rendered.buffer[(2, 1)];
+
+        assert_eq!(marker.symbol(), "▌");
+        assert_eq!(marker.fg, DRAG);
+        assert_eq!(marker.bg, DRAG_SURFACE);
+        assert_eq!(glyph.bg, DRAG_SURFACE);
     }
 }

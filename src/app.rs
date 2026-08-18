@@ -24,7 +24,8 @@ impl Tab {
         })
     }
 
-    fn remove_exited_sessions(&mut self) {
+    fn remove_exited_sessions(&mut self) -> bool {
+        let previous_len = self.sessions.len();
         let previous_active = self.active_session;
         let mut original_index = 0;
         let mut retained_index = 0;
@@ -49,7 +50,14 @@ impl Tab {
         self.active_session = retained_active.or_else(|| {
             (!self.sessions.is_empty()).then(|| retained_before_active.min(self.sessions.len() - 1))
         });
+        self.sessions.len() != previous_len
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DragState {
+    Tab { index: usize },
+    Session { tab: usize, index: usize },
 }
 
 pub(crate) struct App {
@@ -58,6 +66,7 @@ pub(crate) struct App {
     next_tab_number: usize,
     should_quit: bool,
     processes: ProcessTracker,
+    drag: Option<DragState>,
 }
 
 impl App {
@@ -68,6 +77,7 @@ impl App {
             next_tab_number: 1,
             should_quit: false,
             processes: ProcessTracker::new(),
+            drag: None,
         };
         app.add_tab(size)?;
         Ok(app)
@@ -81,6 +91,20 @@ impl App {
         let tab = &mut self.tabs[self.active_tab];
         tab.active_session
             .and_then(|index| tab.sessions.get_mut(index))
+    }
+
+    pub(crate) const fn dragged_tab_index(&self) -> Option<usize> {
+        match self.drag {
+            Some(DragState::Tab { index }) => Some(index),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn dragged_session_index(&self) -> Option<usize> {
+        match self.drag {
+            Some(DragState::Session { tab, index }) if tab == self.active_tab => Some(index),
+            _ => None,
+        }
     }
 
     pub(crate) fn add_tab(&mut self, size: ViewportSize) -> io::Result<()> {
@@ -135,14 +159,16 @@ impl App {
     }
 
     pub(crate) fn remove_exited_sessions(&mut self) {
+        let previous_tab_count = self.tabs.len();
         let previous_active_tab = self.active_tab;
+        let mut removed_session = false;
         let mut original_index = 0;
         let mut retained_index = 0;
         let mut retained_active_tab = None;
         let mut retained_before_active = 0;
 
         self.tabs.retain_mut(|tab| {
-            tab.remove_exited_sessions();
+            removed_session |= tab.remove_exited_sessions();
             let keep = !tab.sessions.is_empty();
             if keep {
                 if previous_active_tab == original_index {
@@ -157,6 +183,9 @@ impl App {
             keep
         });
 
+        if removed_session || self.tabs.len() != previous_tab_count {
+            self.drag = None;
+        }
         if self.tabs.is_empty() {
             self.active_tab = 0;
             self.should_quit = true;
@@ -181,7 +210,17 @@ impl App {
                 self.scroll(mouse.column, mouse.row, targets, true);
                 return Ok(());
             }
-            MouseEventKind::Down(MouseButton::Left) => {}
+            MouseEventKind::Up(MouseButton::Left) => {
+                self.drag = None;
+                return Ok(());
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                self.drag_to(mouse.column, mouse.row, targets);
+                return Ok(());
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.drag = None;
+            }
             _ => return Ok(()),
         }
 
@@ -193,9 +232,14 @@ impl App {
         match target {
             Some(HitTarget::Tab { index, .. }) if index < self.tabs.len() => {
                 self.active_tab = index;
+                self.drag = Some(DragState::Tab { index });
             }
             Some(HitTarget::Session { index, .. }) if index < self.active_tab().sessions.len() => {
                 self.tabs[self.active_tab].active_session = Some(index);
+                self.drag = Some(DragState::Session {
+                    tab: self.active_tab,
+                    index,
+                });
             }
             Some(HitTarget::NewTab { .. }) => self.add_tab(size)?,
             Some(HitTarget::NewSession { .. }) => self.add_session(size)?,
@@ -203,6 +247,50 @@ impl App {
             _ => {}
         }
         Ok(())
+    }
+
+    fn drag_to(&mut self, x: u16, y: u16, targets: &[HitTarget]) {
+        let target = targets
+            .iter()
+            .find(|target| contains(target.area(), x, y))
+            .map(HitTarget::action);
+
+        match (self.drag, target) {
+            (
+                Some(DragState::Tab { index }),
+                Some(HitTarget::Tab {
+                    index: destination, ..
+                }),
+            ) if index < self.tabs.len() && destination < self.tabs.len() => {
+                if index != destination {
+                    let tab = self.tabs.remove(index);
+                    self.tabs.insert(destination, tab);
+                }
+                self.active_tab = destination;
+                self.drag = Some(DragState::Tab { index: destination });
+            }
+            (
+                Some(DragState::Session { tab, index }),
+                Some(HitTarget::Session {
+                    index: destination, ..
+                }),
+            ) if tab == self.active_tab
+                && index < self.tabs[tab].sessions.len()
+                && destination < self.tabs[tab].sessions.len() =>
+            {
+                let sessions = &mut self.tabs[tab].sessions;
+                if index != destination {
+                    let session = sessions.remove(index);
+                    sessions.insert(destination, session);
+                }
+                self.tabs[tab].active_session = Some(destination);
+                self.drag = Some(DragState::Session {
+                    tab,
+                    index: destination,
+                });
+            }
+            _ => {}
+        }
     }
 
     fn scroll(&mut self, x: u16, y: u16, targets: &[HitTarget], forward: bool) {
@@ -242,11 +330,13 @@ impl App {
 #[cfg(test)]
 mod tests {
     use std::{
+        sync::Arc,
         thread,
         time::{Duration, Instant},
     };
 
     use super::*;
+    use ratatui::{crossterm::event::KeyModifiers, layout::Rect};
 
     #[test]
     fn exited_session_is_removed_and_remaining_session_is_selected() {
@@ -326,6 +416,103 @@ mod tests {
     }
 
     #[test]
+    fn dragging_a_tab_moves_it_and_keeps_it_active() {
+        let size = ViewportSize::new(24, 80);
+        let mut app = App::new(size).expect("spawn first tab");
+        app.add_tab(size).expect("spawn second tab");
+        app.add_tab(size).expect("spawn third tab");
+        let targets = [
+            HitTarget::Tab {
+                index: 0,
+                area: Rect::new(0, 23, 8, 1),
+            },
+            HitTarget::Tab {
+                index: 1,
+                area: Rect::new(8, 23, 8, 1),
+            },
+            HitTarget::Tab {
+                index: 2,
+                area: Rect::new(16, 23, 8, 1),
+            },
+        ];
+
+        app.handle_mouse(
+            mouse(MouseEventKind::Down(MouseButton::Left), 1, 23),
+            &targets,
+            size,
+        )
+        .unwrap();
+        app.handle_mouse(
+            mouse(MouseEventKind::Drag(MouseButton::Left), 17, 23),
+            &targets,
+            size,
+        )
+        .unwrap();
+
+        assert!(app.tabs[0].title.starts_with("2 "));
+        assert!(app.tabs[1].title.starts_with("3 "));
+        assert!(app.tabs[2].title.starts_with("1 "));
+        assert_eq!(app.active_tab, 2);
+        assert_eq!(app.dragged_tab_index(), Some(2));
+
+        app.handle_mouse(
+            mouse(MouseEventKind::Up(MouseButton::Left), 17, 23),
+            &targets,
+            size,
+        )
+        .unwrap();
+        assert_eq!(app.dragged_tab_index(), None);
+    }
+
+    #[test]
+    fn dragging_a_rail_icon_moves_its_session_and_keeps_it_active() {
+        let size = ViewportSize::new(24, 80);
+        let mut app = App::new(size).expect("spawn first session");
+        app.add_session(size).expect("spawn second session");
+        app.add_session(size).expect("spawn third session");
+        let third_parser = Arc::clone(&app.tabs[0].sessions[2].parser);
+        let targets = [
+            HitTarget::Session {
+                index: 0,
+                area: Rect::new(75, 0, 5, 3),
+            },
+            HitTarget::Session {
+                index: 1,
+                area: Rect::new(75, 3, 5, 3),
+            },
+            HitTarget::Session {
+                index: 2,
+                area: Rect::new(75, 6, 5, 3),
+            },
+        ];
+
+        app.handle_mouse(
+            mouse(MouseEventKind::Down(MouseButton::Left), 77, 7),
+            &targets,
+            size,
+        )
+        .unwrap();
+        app.handle_mouse(
+            mouse(MouseEventKind::Drag(MouseButton::Left), 77, 1),
+            &targets,
+            size,
+        )
+        .unwrap();
+
+        assert!(Arc::ptr_eq(&app.tabs[0].sessions[0].parser, &third_parser));
+        assert_eq!(app.active_tab().active_session, Some(0));
+        assert_eq!(app.dragged_session_index(), Some(0));
+
+        app.handle_mouse(
+            mouse(MouseEventKind::Up(MouseButton::Left), 77, 1),
+            &targets,
+            size,
+        )
+        .unwrap();
+        assert_eq!(app.dragged_session_index(), None);
+    }
+
+    #[test]
     fn simultaneous_exits_select_the_adjacent_retained_session() {
         let size = ViewportSize::new(24, 80);
         let mut app = App::new(size).expect("spawn first session");
@@ -340,6 +527,15 @@ mod tests {
 
         assert_eq!(app.active_tab().sessions.len(), 2);
         assert_eq!(app.active_tab().active_session, Some(0));
+    }
+
+    fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
     }
 
     fn wait_for_session_count(app: &mut App, expected: usize) {
