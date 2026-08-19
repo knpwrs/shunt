@@ -20,7 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use app::App;
+use app::{App, ShortcutAction};
 #[cfg(windows)]
 use ratatui::crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 #[cfg(unix)]
@@ -28,7 +28,10 @@ use ratatui::crossterm::style::Print;
 use ratatui::{
     DefaultTerminal,
     crossterm::{
-        event::{self, DisableBracketedPaste, EnableBracketedPaste, Event},
+        event::{
+            self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyboardEnhancementFlags,
+            PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+        },
         execute,
         terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate},
     },
@@ -149,6 +152,9 @@ fn run(terminal: &mut DefaultTerminal, shutdown: &AtomicBool) -> io::Result<()> 
         }
 
         let now = Instant::now();
+        if app.update_shortcut_hints(now) {
+            scheduler.request();
+        }
         if now >= next_maintenance {
             if refresh_app_state(&mut app) {
                 scheduler.request();
@@ -172,9 +178,12 @@ fn run(terminal: &mut DefaultTerminal, shutdown: &AtomicBool) -> io::Result<()> 
             continue;
         }
 
-        let wake_at = scheduler
+        let mut wake_at = scheduler
             .deadline(now)
             .map_or(next_maintenance, |deadline| deadline.min(next_maintenance));
+        if let Some(deadline) = app.shortcut_hint_deadline() {
+            wake_at = wake_at.min(deadline);
+        }
         let timeout = wake_at.saturating_duration_since(Instant::now());
         if let Some(event) = events.recv_timeout(timeout)? {
             handle_event(event, &mut app, &mut scheduler, &hit_targets, &mut screen)?;
@@ -194,13 +203,17 @@ fn handle_event(
 ) -> io::Result<()> {
     match event {
         AppEvent::Terminal(result) => match result? {
-            Event::Key(key) => {
-                let session = app.focused_session_mut();
-                let application_cursor = session.application_cursor();
-                if let Some(bytes) = input::encode_key(key, application_cursor) {
-                    let _ = session.write(bytes);
+            Event::Key(key) => match app.handle_shortcut_key(key, Instant::now()) {
+                ShortcutAction::Forward => {
+                    let session = app.focused_session_mut();
+                    let application_cursor = session.application_cursor();
+                    if let Some(bytes) = input::encode_key(key, application_cursor) {
+                        let _ = session.write(bytes);
+                    }
                 }
-            }
+                ShortcutAction::Consumed => {}
+                ShortcutAction::Redraw => scheduler.request(),
+            },
             Event::Paste(text) => {
                 let session = app.focused_session_mut();
                 let bytes = input::encode_paste(&text, session.bracketed_paste());
@@ -216,7 +229,11 @@ fn handle_event(
                 scheduler.request();
             }
             Event::FocusGained => scheduler.request(),
-            Event::FocusLost => {}
+            Event::FocusLost => {
+                if app.clear_shortcut_hints() {
+                    scheduler.request();
+                }
+            }
         },
         AppEvent::PtyDirty(session) => {
             if app.is_visible_session(session) {
@@ -262,13 +279,23 @@ fn disable_mouse_capture() -> io::Result<()> {
 
 fn enable_terminal_features() -> io::Result<()> {
     enable_mouse_capture()?;
-    execute!(io::stdout(), EnableBracketedPaste)
+    execute!(io::stdout(), EnableBracketedPaste)?;
+    execute!(
+        io::stdout(),
+        PushKeyboardEnhancementFlags(
+            KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
+                | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
+                | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
+        )
+    )
 }
 
 fn disable_terminal_features() -> io::Result<()> {
+    let keyboard_result = execute!(io::stdout(), PopKeyboardEnhancementFlags);
     let paste_result = execute!(io::stdout(), DisableBracketedPaste);
     let mouse_result = disable_mouse_capture();
-    paste_result.and(mouse_result)
+    keyboard_result.and(paste_result).and(mouse_result)
 }
 
 fn install_panic_hook() {

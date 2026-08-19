@@ -1,6 +1,12 @@
-use std::io;
+use std::{
+    io,
+    time::{Duration, Instant},
+};
 
-use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, ModifierKeyCode, MouseButton, MouseEvent,
+    MouseEventKind,
+};
 
 use crate::{
     process::ProcessTracker,
@@ -12,7 +18,8 @@ use crate::{
 pub(crate) const RAIL_WIDTH: u16 = 5;
 const DEFAULT_DRAWER_WIDTH: u16 = 40;
 const MIN_PANE_WIDTH: u16 = 20;
-const DOUBLE_CLICK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(400);
+const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(400);
+const SHORTCUT_HINT_DELAY: Duration = Duration::from_millis(350);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PaneFocus {
@@ -162,6 +169,74 @@ struct RailClick {
     row: u16,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ShortcutAction {
+    Forward,
+    Consumed,
+    Redraw,
+}
+
+#[derive(Debug, Default)]
+struct ShortcutHints {
+    option_keys: u8,
+    pressed_at: Option<Instant>,
+    visible: bool,
+}
+
+impl ShortcutHints {
+    fn handle_option_key(&mut self, key: KeyEvent, now: Instant) -> Option<ShortcutAction> {
+        let side = match key.code {
+            KeyCode::Modifier(ModifierKeyCode::LeftAlt) => 1,
+            KeyCode::Modifier(ModifierKeyCode::RightAlt) => 2,
+            _ => return None,
+        };
+
+        match key.kind {
+            KeyEventKind::Press => {
+                if self.option_keys == 0 {
+                    self.pressed_at = Some(now);
+                }
+                self.option_keys |= side;
+                Some(ShortcutAction::Consumed)
+            }
+            KeyEventKind::Release => {
+                self.option_keys &= !side;
+                if self.option_keys != 0 {
+                    return Some(ShortcutAction::Consumed);
+                }
+                self.pressed_at = None;
+                let redraw = self.visible;
+                self.visible = false;
+                Some(if redraw {
+                    ShortcutAction::Redraw
+                } else {
+                    ShortcutAction::Consumed
+                })
+            }
+            KeyEventKind::Repeat => Some(ShortcutAction::Consumed),
+        }
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        (!self.visible && self.option_keys != 0)
+            .then(|| self.pressed_at.map(|started| started + SHORTCUT_HINT_DELAY))
+            .flatten()
+    }
+
+    fn update(&mut self, now: Instant) -> bool {
+        if self.deadline().is_some_and(|deadline| now >= deadline) {
+            self.visible = true;
+            return true;
+        }
+        false
+    }
+
+    fn clear(&mut self) -> bool {
+        self.option_keys = 0;
+        self.pressed_at = None;
+        std::mem::take(&mut self.visible)
+    }
+}
 pub(crate) struct App {
     pub(crate) tabs: Vec<Tab>,
     pub(crate) active_tab: usize,
@@ -172,6 +247,7 @@ pub(crate) struct App {
     processes: ProcessTracker,
     drag: Option<DragState>,
     last_rail_click: Option<RailClick>,
+    shortcut_hints: ShortcutHints,
 }
 
 impl App {
@@ -186,6 +262,7 @@ impl App {
             processes: ProcessTracker::new(),
             drag: None,
             last_rail_click: None,
+            shortcut_hints: ShortcutHints::default(),
         };
         app.add_tab(size)?;
         Ok(app)
@@ -206,6 +283,83 @@ impl App {
             _ => tab.main_session,
         };
         &mut tab.sessions[index]
+    }
+
+    pub(crate) fn handle_shortcut_key(&mut self, key: KeyEvent, now: Instant) -> ShortcutAction {
+        if let Some(action) = self.shortcut_hints.handle_option_key(key, now) {
+            return action;
+        }
+        if !key.modifiers.contains(KeyModifiers::ALT) {
+            return ShortcutAction::Forward;
+        }
+
+        let KeyCode::Char(character) = key.code else {
+            return ShortcutAction::Forward;
+        };
+        let target = match character.to_ascii_lowercase() {
+            tab @ '1'..='9' => Some((true, tab as usize - '1' as usize)),
+            session @ 'a'..='z' => Some((false, session as usize - 'a' as usize)),
+            _ => None,
+        };
+        let Some((tab_shortcut, index)) = target else {
+            return ShortcutAction::Forward;
+        };
+        if key.kind != KeyEventKind::Press {
+            return ShortcutAction::Consumed;
+        }
+
+        let changed = if tab_shortcut {
+            self.select_tab_shortcut(index)
+        } else {
+            self.select_session_shortcut(index)
+        };
+        if changed {
+            ShortcutAction::Redraw
+        } else {
+            ShortcutAction::Consumed
+        }
+    }
+
+    pub(crate) const fn shortcut_hints_visible(&self) -> bool {
+        self.shortcut_hints.visible
+    }
+
+    pub(crate) fn shortcut_hint_deadline(&self) -> Option<Instant> {
+        self.shortcut_hints.deadline()
+    }
+
+    pub(crate) fn update_shortcut_hints(&mut self, now: Instant) -> bool {
+        self.shortcut_hints.update(now)
+    }
+
+    pub(crate) fn clear_shortcut_hints(&mut self) -> bool {
+        self.shortcut_hints.clear()
+    }
+
+    fn select_tab_shortcut(&mut self, index: usize) -> bool {
+        if index >= self.tabs.len() || index == self.active_tab {
+            return false;
+        }
+        self.active_tab = index;
+        self.drag = None;
+        self.last_rail_click = None;
+        true
+    }
+
+    fn select_session_shortcut(&mut self, index: usize) -> bool {
+        let tab = &mut self.tabs[self.active_tab];
+        if index >= tab.sessions.len() {
+            return false;
+        }
+        let before = (tab.main_session, tab.drawer_session, tab.focus);
+        if tab.drawer_open {
+            tab.select_drawer(index);
+        } else {
+            tab.select_main(index);
+        }
+        self.drag = None;
+        self.last_rail_click = None;
+        before != (tab.main_session, tab.drawer_session, tab.focus)
     }
 
     pub(crate) fn is_visible_session(&self, id: SessionId) -> bool {
@@ -625,10 +779,90 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use ratatui::{crossterm::event::KeyModifiers, layout::Rect};
+    use ratatui::{
+        crossterm::event::{KeyEvent, ModifierKeyCode},
+        layout::Rect,
+    };
 
     const MAIN_SIZE: ViewportSize = ViewportSize::new(24, 60);
     const DRAWER_SIZE: ViewportSize = ViewportSize::new(24, 35);
+    #[test]
+    fn option_number_switches_tabs_by_visible_position() {
+        let mut app =
+            App::new(MAIN_SIZE, EventSender::disconnected()).expect("spawn initial shell");
+        app.add_tab(MAIN_SIZE).expect("spawn second tab");
+        app.add_tab(MAIN_SIZE).expect("spawn third tab");
+        let now = Instant::now();
+
+        assert_eq!(
+            app.handle_shortcut_key(option_character('1'), now),
+            ShortcutAction::Redraw
+        );
+        assert_eq!(app.active_tab, 0);
+        assert_eq!(
+            app.handle_shortcut_key(option_character('3'), now),
+            ShortcutAction::Redraw
+        );
+        assert_eq!(app.active_tab, 2);
+        assert_eq!(
+            app.handle_shortcut_key(option_character('9'), now),
+            ShortcutAction::Consumed
+        );
+        assert_eq!(app.active_tab, 2);
+    }
+
+    #[test]
+    fn option_letter_switches_the_active_tabs_rail_selection() {
+        let mut app = app_with_three_shells();
+        let now = Instant::now();
+
+        assert_eq!(
+            app.handle_shortcut_key(option_character('a'), now),
+            ShortcutAction::Redraw
+        );
+        assert_eq!(app.active_tab().main_session, 0);
+
+        app.active_tab_mut().drawer_open = true;
+        assert_eq!(
+            app.handle_shortcut_key(option_character('C'), now),
+            ShortcutAction::Redraw
+        );
+        assert_eq!(app.active_tab().main_session, 0);
+        assert_eq!(app.active_tab().drawer_session, Some(2));
+        assert_eq!(app.active_tab().focus, PaneFocus::Drawer);
+    }
+
+    #[test]
+    fn holding_option_reveals_hints_after_the_delay() {
+        let mut app =
+            App::new(MAIN_SIZE, EventSender::disconnected()).expect("spawn initial shell");
+        let started = Instant::now();
+
+        assert_eq!(
+            app.handle_shortcut_key(option_modifier(KeyEventKind::Press), started),
+            ShortcutAction::Consumed
+        );
+        assert_eq!(
+            app.shortcut_hint_deadline(),
+            Some(started + SHORTCUT_HINT_DELAY)
+        );
+        assert!(
+            !app.update_shortcut_hints(started + SHORTCUT_HINT_DELAY - Duration::from_nanos(1))
+        );
+        assert!(!app.shortcut_hints_visible());
+
+        assert!(app.update_shortcut_hints(started + SHORTCUT_HINT_DELAY));
+        assert!(app.shortcut_hints_visible());
+        assert_eq!(
+            app.handle_shortcut_key(
+                option_modifier(KeyEventKind::Release),
+                started + SHORTCUT_HINT_DELAY,
+            ),
+            ShortcutAction::Redraw
+        );
+        assert!(!app.shortcut_hints_visible());
+        assert_eq!(app.shortcut_hint_deadline(), None);
+    }
 
     #[test]
     fn creating_a_shell_while_closed_selects_it_as_the_main_shell() {
@@ -907,6 +1141,22 @@ mod tests {
                 area: Rect::new(95, 6, 5, 3),
             },
         ]
+    }
+
+    fn option_character(character: char) -> KeyEvent {
+        KeyEvent::new_with_kind(
+            KeyCode::Char(character),
+            KeyModifiers::ALT,
+            KeyEventKind::Press,
+        )
+    }
+
+    fn option_modifier(kind: KeyEventKind) -> KeyEvent {
+        KeyEvent::new_with_kind(
+            KeyCode::Modifier(ModifierKeyCode::LeftAlt),
+            KeyModifiers::ALT,
+            kind,
+        )
     }
 
     fn click(app: &mut App, targets: &[HitTarget], column: u16, row: u16) {

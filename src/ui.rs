@@ -2,7 +2,7 @@ use ratatui::{
     Frame,
     layout::{Alignment, Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
-    text::Line,
+    text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
 use tui_term::widget::PseudoTerminal;
@@ -15,6 +15,11 @@ use crate::{
 const TAB_BAR_HEIGHT: u16 = 1;
 const RAIL_ITEM_HEIGHT: u16 = 3;
 const ACTION_WIDTH: u16 = 3;
+const TAB_HINTS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
+const RAIL_HINTS: [&str; 26] = [
+    "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s",
+    "t", "u", "v", "w", "x", "y", "z",
+];
 
 const CANVAS: Color = Color::Rgb(10, 12, 16);
 const CHROME: Color = Color::Rgb(20, 24, 31);
@@ -221,10 +226,27 @@ fn render_tabs(frame: &mut Frame<'_>, app: &App, area: Rect) -> Vec<HitTarget> {
         } else {
             Style::new().fg(MUTED).bg(CHROME)
         };
-        frame.render_widget(
-            Paragraph::new(Line::from(format!(" {} ", tab.title))).style(style),
-            tab_area,
-        );
+        let line = if app.shortcut_hints_visible() && index < TAB_HINTS.len() {
+            let label = tab
+                .title
+                .split_once(' ')
+                .map_or(tab.title.as_str(), |(_, label)| label);
+            Line::from(vec![
+                Span::raw(" "),
+                Span::styled(
+                    TAB_HINTS[index],
+                    Style::new()
+                        .fg(DRAG)
+                        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+                ),
+                Span::raw(" "),
+                Span::raw(label),
+                Span::raw(" "),
+            ])
+        } else {
+            Line::from(format!(" {} ", tab.title))
+        };
+        frame.render_widget(Paragraph::new(line).style(style), tab_area);
         targets.push(HitTarget::Tab {
             index,
             area: tab_area,
@@ -296,6 +318,9 @@ fn render_rail(frame: &mut Frame<'_>, app: &App, area: Rect) -> Vec<HitTarget> {
             icon.color
         };
         render_rail_item(frame, item_area, icon.glyph, foreground, active, dragging);
+        if app.shortcut_hints_visible() && index < RAIL_HINTS.len() {
+            render_rail_hint(frame, item_area, RAIL_HINTS[index]);
+        }
         targets.push(HitTarget::Session {
             index,
             area: item_area,
@@ -312,6 +337,25 @@ fn render_rail(frame: &mut Frame<'_>, app: &App, area: Rect) -> Vec<HitTarget> {
     targets.push(HitTarget::SessionRail { area });
 
     targets
+}
+
+fn render_rail_hint(frame: &mut Frame<'_>, rail_item_area: Rect, hint: &'static str) {
+    if rail_item_area.x == 0 || rail_item_area.height == 0 {
+        return;
+    }
+
+    let content_y = rail_item_area
+        .y
+        .saturating_add(rail_item_area.height.saturating_sub(1) / 2);
+    let hint_area = Rect::new(rail_item_area.x - 1, content_y, 1, 1);
+    frame.render_widget(
+        Paragraph::new(hint).style(
+            Style::new()
+                .fg(DRAG)
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+        ),
+        hint_area,
+    );
 }
 
 fn render_rail_item(
@@ -440,6 +484,61 @@ mod tests {
     }
 
     #[test]
+    fn option_hints_mark_tab_numbers_and_render_beside_rail_icons() {
+        let mut app = App::new(ViewportSize::new(29, 95), EventSender::disconnected())
+            .expect("spawn first tab");
+        app.add_tab(ViewportSize::new(29, 95))
+            .expect("spawn second tab");
+        app.add_session(ViewportSize::new(29, 95))
+            .expect("spawn second rail session");
+        show_shortcut_hints(&mut app);
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut targets = Vec::new();
+
+        let rendered = terminal
+            .draw(|frame| targets = render(frame, &app))
+            .unwrap();
+
+        for (index, expected) in TAB_HINTS.iter().take(2).enumerate() {
+            let area = targets
+                .iter()
+                .find_map(|target| match target {
+                    HitTarget::Tab {
+                        index: target_index,
+                        area,
+                    } if *target_index == index => Some(*area),
+                    _ => None,
+                })
+                .expect("hinted tab target");
+            let hint = &rendered.buffer[(area.x + 1, area.y)];
+            assert_eq!(hint.symbol(), *expected);
+            assert_eq!(hint.fg, DRAG);
+        }
+
+        for (index, expected) in RAIL_HINTS.iter().take(2).enumerate() {
+            let area = targets
+                .iter()
+                .find_map(|target| match target {
+                    HitTarget::Session {
+                        index: target_index,
+                        area,
+                    } if *target_index == index => Some(*area),
+                    _ => None,
+                })
+                .expect("hinted rail target");
+            let hint_x = area.x.checked_sub(1).expect("rail has room for hint");
+            let hint = &rendered.buffer[(hint_x, area.y + 1)];
+            let icon = &rendered.buffer[(area.x + 2, area.y + 1)];
+            assert!(hint_x < area.x);
+            assert_eq!(hint.symbol(), *expected);
+            assert_eq!(hint.fg, DRAG);
+            assert_eq!(icon.symbol(), app.active_tab().sessions[index].icon().glyph);
+            assert_ne!(icon.symbol(), *expected);
+        }
+    }
+
+    #[test]
     fn dragged_rail_item_uses_grabbed_surface() {
         let backend = TestBackend::new(5, 3);
         let mut terminal = Terminal::new(backend).unwrap();
@@ -450,6 +549,7 @@ mod tests {
             })
             .unwrap();
         let marker = &rendered.buffer[(0, 0)];
+
         let glyph = &rendered.buffer[(2, 1)];
 
         assert_eq!(marker.symbol(), "│");
@@ -478,6 +578,25 @@ mod tests {
         }
     }
 
+    fn show_shortcut_hints(app: &mut App) {
+        use std::time::{Duration, Instant};
+
+        use ratatui::crossterm::event::{
+            KeyCode, KeyEvent, KeyEventKind, KeyModifiers, ModifierKeyCode,
+        };
+
+        let started = Instant::now();
+        let action = app.handle_shortcut_key(
+            KeyEvent::new_with_kind(
+                KeyCode::Modifier(ModifierKeyCode::LeftAlt),
+                KeyModifiers::ALT,
+                KeyEventKind::Press,
+            ),
+            started,
+        );
+        assert_eq!(action, crate::app::ShortcutAction::Consumed);
+        assert!(app.update_shortcut_hints(started + Duration::from_secs(1)));
+    }
     fn open_drawer(app: &mut App) {
         use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
