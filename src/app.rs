@@ -4,42 +4,121 @@ use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 
 use crate::{
     process::ProcessTracker,
-    session::{Session, ViewportSize},
+    runtime::EventSender,
+    session::{Session, SessionId, ViewportSize},
     ui::{HitTarget, contains},
 };
+
+pub(crate) const RAIL_WIDTH: u16 = 5;
+const DEFAULT_DRAWER_WIDTH: u16 = 40;
+const MIN_PANE_WIDTH: u16 = 20;
+const DOUBLE_CLICK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(400);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PaneFocus {
+    Main,
+    Drawer,
+}
 
 pub(crate) struct Tab {
     pub(crate) title: String,
     pub(crate) sessions: Vec<Session>,
-    pub(crate) active_session: Option<usize>,
+    pub(crate) main_session: usize,
+    pub(crate) drawer_session: Option<usize>,
+    focus: PaneFocus,
+    drawer_open: bool,
+    drawer_width: u16,
 }
 
 impl Tab {
-    fn new(number: usize, size: ViewportSize) -> io::Result<Self> {
-        let session = Session::spawn(size)?;
+    fn new(
+        number: usize,
+        id: SessionId,
+        size: ViewportSize,
+        events: EventSender,
+    ) -> io::Result<Self> {
+        let session = Session::spawn(id, size, events)?;
         Ok(Self {
             title: format!("{number} {}", session.label),
             sessions: vec![session],
-            active_session: Some(0),
+            main_session: 0,
+            drawer_session: None,
+            focus: PaneFocus::Main,
+            drawer_open: false,
+            drawer_width: DEFAULT_DRAWER_WIDTH,
         })
+    }
+
+    fn sessions_mut(&mut self) -> impl Iterator<Item = &mut Session> {
+        self.sessions.iter_mut()
+    }
+
+    pub(crate) fn selected_rail_session(&self) -> usize {
+        if self.drawer_open {
+            self.drawer_session.unwrap_or(self.main_session)
+        } else {
+            self.main_session
+        }
+    }
+
+    fn select_main(&mut self, index: usize) {
+        let previous_main = self.main_session;
+        if self.drawer_session == Some(index) {
+            self.drawer_session = (previous_main != index).then_some(previous_main);
+        }
+        self.main_session = index;
+        self.focus = PaneFocus::Main;
+    }
+
+    fn select_drawer(&mut self, index: usize) {
+        if index == self.main_session {
+            if let Some(previous_drawer) = self.drawer_session {
+                self.main_session = previous_drawer;
+                self.drawer_session = Some(index);
+            }
+        } else {
+            self.drawer_session = Some(index);
+        }
+        self.focus = PaneFocus::Drawer;
+    }
+
+    fn ensure_drawer_session(&mut self) -> bool {
+        if self.sessions.len() < 2 {
+            self.drawer_session = None;
+            return false;
+        }
+        if self.drawer_session == Some(self.main_session) || self.drawer_session.is_none() {
+            self.drawer_session =
+                (0..self.sessions.len()).find(|&index| index != self.main_session);
+        }
+        self.drawer_session.is_some()
     }
 
     fn remove_exited_sessions(&mut self) -> bool {
         let previous_len = self.sessions.len();
-        let previous_active = self.active_session;
+        let previous_main = self.main_session;
+        let previous_drawer = self.drawer_session;
         let mut original_index = 0;
         let mut retained_index = 0;
-        let mut retained_active = None;
-        let mut retained_before_active = 0;
+        let mut retained_main = None;
+        let mut retained_drawer = None;
+        let mut retained_before_main = 0;
+        let mut retained_before_drawer = 0;
 
         self.sessions.retain(|session| {
             let keep = !session.is_finished();
             if keep {
-                if previous_active == Some(original_index) {
-                    retained_active = Some(retained_index);
+                if original_index == previous_main {
+                    retained_main = Some(retained_index);
                 }
-                if previous_active.is_some_and(|active| original_index < active) {
-                    retained_before_active += 1;
+                if previous_drawer == Some(original_index) {
+                    retained_drawer = Some(retained_index);
+                }
+                if original_index < previous_main {
+                    retained_before_main += 1;
+                }
+                if previous_drawer.is_some_and(|drawer| original_index < drawer) {
+                    retained_before_drawer += 1;
                 }
                 retained_index += 1;
             }
@@ -47,9 +126,24 @@ impl Tab {
             keep
         });
 
-        self.active_session = retained_active.or_else(|| {
-            (!self.sessions.is_empty()).then(|| retained_before_active.min(self.sessions.len() - 1))
-        });
+        if self.sessions.is_empty() {
+            return previous_len != 0;
+        }
+
+        self.main_session = retained_main
+            .or(retained_drawer)
+            .unwrap_or_else(|| retained_before_main.min(self.sessions.len() - 1));
+        self.drawer_session = retained_drawer.filter(|&index| index != self.main_session);
+        if self.drawer_session.is_none() && previous_drawer.is_some() {
+            let preferred = retained_before_drawer.min(self.sessions.len() - 1);
+            self.drawer_session = (0..self.sessions.len())
+                .filter(|&index| index != self.main_session)
+                .min_by_key(|&index| index.abs_diff(preferred));
+        }
+        if self.drawer_open && !self.ensure_drawer_session() {
+            self.drawer_open = false;
+            self.focus = PaneFocus::Main;
+        }
         self.sessions.len() != previous_len
     }
 }
@@ -58,26 +152,40 @@ impl Tab {
 enum DragState {
     Tab { index: usize },
     Session { tab: usize, index: usize },
+    RailResize { anchor_x: u16, anchor_width: u16 },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RailClick {
+    at: std::time::Instant,
+    column: u16,
+    row: u16,
 }
 
 pub(crate) struct App {
     pub(crate) tabs: Vec<Tab>,
     pub(crate) active_tab: usize,
     next_tab_number: usize,
+    next_session_id: u64,
+    events: EventSender,
     should_quit: bool,
     processes: ProcessTracker,
     drag: Option<DragState>,
+    last_rail_click: Option<RailClick>,
 }
 
 impl App {
-    pub(crate) fn new(size: ViewportSize) -> io::Result<Self> {
+    pub(crate) fn new(size: ViewportSize, events: EventSender) -> io::Result<Self> {
         let mut app = Self {
             tabs: Vec::new(),
             active_tab: 0,
             next_tab_number: 1,
+            next_session_id: 1,
+            events,
             should_quit: false,
             processes: ProcessTracker::new(),
             drag: None,
+            last_rail_click: None,
         };
         app.add_tab(size)?;
         Ok(app)
@@ -86,11 +194,39 @@ impl App {
     pub(crate) fn active_tab(&self) -> &Tab {
         &self.tabs[self.active_tab]
     }
+    #[cfg(test)]
+    fn active_tab_mut(&mut self) -> &mut Tab {
+        &mut self.tabs[self.active_tab]
+    }
 
-    pub(crate) fn active_session_mut(&mut self) -> Option<&mut Session> {
+    pub(crate) fn focused_session_mut(&mut self) -> &mut Session {
         let tab = &mut self.tabs[self.active_tab];
-        tab.active_session
-            .and_then(|index| tab.sessions.get_mut(index))
+        let index = match (tab.focus, tab.drawer_open, tab.drawer_session) {
+            (PaneFocus::Drawer, true, Some(index)) => index,
+            _ => tab.main_session,
+        };
+        &mut tab.sessions[index]
+    }
+
+    pub(crate) fn is_visible_session(&self, id: SessionId) -> bool {
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return false;
+        };
+        tab.sessions[tab.main_session].id() == id
+            || (tab.drawer_open
+                && tab
+                    .drawer_session
+                    .is_some_and(|index| tab.sessions[index].id() == id))
+    }
+
+    pub(crate) fn begin_visible_render(&self) {
+        let tab = self.active_tab();
+        tab.sessions[tab.main_session].begin_render();
+        if tab.drawer_open
+            && let Some(index) = tab.drawer_session
+        {
+            tab.sessions[index].begin_render();
+        }
     }
 
     pub(crate) const fn dragged_tab_index(&self) -> Option<usize> {
@@ -107,8 +243,21 @@ impl App {
         }
     }
 
+    pub(crate) fn drawer_width(&self, screen_width: u16) -> u16 {
+        self.active_tab().drawer_width.clamp(
+            MIN_PANE_WIDTH.min(maximum_drawer_width(screen_width)),
+            maximum_drawer_width(screen_width),
+        )
+    }
+
+    pub(crate) fn drawer_is_visible(&self) -> bool {
+        let tab = self.active_tab();
+        tab.drawer_open && tab.drawer_session.is_some()
+    }
+
     pub(crate) fn add_tab(&mut self, size: ViewportSize) -> io::Result<()> {
-        let tab = Tab::new(self.next_tab_number, size)?;
+        let id = self.take_session_id();
+        let tab = Tab::new(self.next_tab_number, id, size, self.events.clone())?;
         self.next_tab_number += 1;
         self.tabs.push(tab);
         self.active_tab = self.tabs.len() - 1;
@@ -116,21 +265,40 @@ impl App {
     }
 
     pub(crate) fn add_session(&mut self, size: ViewportSize) -> io::Result<()> {
+        let id = self.take_session_id();
+        let events = self.events.clone();
         let tab = &mut self.tabs[self.active_tab];
-        tab.sessions.push(Session::spawn(size)?);
-        tab.active_session = Some(tab.sessions.len() - 1);
+        let previous_main = tab.main_session;
+        tab.sessions.push(Session::spawn(id, size, events)?);
+        let index = tab.sessions.len() - 1;
+        if tab.drawer_open {
+            tab.select_drawer(index);
+        } else {
+            if tab.drawer_session.is_none() {
+                tab.drawer_session = Some(previous_main);
+            }
+            tab.select_main(index);
+        }
         Ok(())
     }
 
-    pub(crate) fn resize(&self, size: ViewportSize) {
-        for tab in &self.tabs {
-            for session in &tab.sessions {
-                let _ = session.resize(size);
-            }
+    fn take_session_id(&mut self) -> SessionId {
+        let id = SessionId::new(self.next_session_id);
+        self.next_session_id = self.next_session_id.saturating_add(1);
+        id
+    }
+
+    pub(crate) fn resize(&self, main_size: ViewportSize, drawer_size: ViewportSize) {
+        let tab = self.active_tab();
+        let _ = tab.sessions[tab.main_session].resize(main_size);
+        if tab.drawer_open
+            && let Some(index) = tab.drawer_session
+        {
+            let _ = tab.sessions[index].resize(drawer_size);
         }
     }
 
-    pub(crate) fn refresh_process_icons(&mut self) {
+    pub(crate) fn refresh_process_icons(&mut self) -> bool {
         #[cfg(windows)]
         self.processes.set_roots(
             self.tabs
@@ -140,10 +308,11 @@ impl App {
                 .collect(),
         );
         if !self.processes.refresh() {
-            return;
+            return false;
         }
+        let mut changed = false;
         let processes = &self.processes;
-        for session in self.tabs.iter_mut().flat_map(|tab| &mut tab.sessions) {
+        for session in self.tabs.iter_mut().flat_map(Tab::sessions_mut) {
             #[cfg(unix)]
             let application = session
                 .foreground_process_group()
@@ -153,12 +322,13 @@ impl App {
                 .root_process_id()
                 .and_then(|root| processes.application_below(root));
             if let Some(application) = application {
-                session.update_application(application);
+                changed |= session.update_application(application);
             }
         }
+        changed
     }
 
-    pub(crate) fn remove_exited_sessions(&mut self) {
+    pub(crate) fn remove_exited_sessions(&mut self) -> bool {
         let previous_tab_count = self.tabs.len();
         let previous_active_tab = self.active_tab;
         let mut removed_session = false;
@@ -182,8 +352,9 @@ impl App {
             original_index += 1;
             keep
         });
+        let changed = removed_session || self.tabs.len() != previous_tab_count;
 
-        if removed_session || self.tabs.len() != previous_tab_count {
+        if changed {
             self.drag = None;
         }
         if self.tabs.is_empty() {
@@ -193,20 +364,25 @@ impl App {
             self.active_tab = retained_active_tab
                 .unwrap_or_else(|| retained_before_active.min(self.tabs.len() - 1));
         }
+        changed
     }
 
     pub(crate) fn handle_mouse(
         &mut self,
         mouse: MouseEvent,
         targets: &[HitTarget],
-        size: ViewportSize,
+        main_size: ViewportSize,
+        drawer_size: ViewportSize,
+        screen_width: u16,
     ) -> io::Result<()> {
         match mouse.kind {
             MouseEventKind::ScrollUp => {
+                self.last_rail_click = None;
                 self.scroll(mouse.column, mouse.row, targets, false);
                 return Ok(());
             }
             MouseEventKind::ScrollDown => {
+                self.last_rail_click = None;
                 self.scroll(mouse.column, mouse.row, targets, true);
                 return Ok(());
             }
@@ -215,7 +391,7 @@ impl App {
                 return Ok(());
             }
             MouseEventKind::Drag(MouseButton::Left) => {
-                self.drag_to(mouse.column, mouse.row, targets);
+                self.drag_to(mouse.column, mouse.row, targets, screen_width);
                 return Ok(());
             }
             MouseEventKind::Down(MouseButton::Left) => {
@@ -231,25 +407,115 @@ impl App {
 
         match target {
             Some(HitTarget::Tab { index, .. }) if index < self.tabs.len() => {
+                self.last_rail_click = None;
                 self.active_tab = index;
                 self.drag = Some(DragState::Tab { index });
             }
             Some(HitTarget::Session { index, .. }) if index < self.active_tab().sessions.len() => {
-                self.tabs[self.active_tab].active_session = Some(index);
+                self.last_rail_click = None;
+                let tab = &mut self.tabs[self.active_tab];
+                if tab.drawer_open {
+                    tab.select_drawer(index);
+                } else {
+                    tab.select_main(index);
+                }
                 self.drag = Some(DragState::Session {
                     tab: self.active_tab,
                     index,
                 });
             }
-            Some(HitTarget::NewTab { .. }) => self.add_tab(size)?,
-            Some(HitTarget::NewSession { .. }) => self.add_session(size)?,
-            Some(HitTarget::Quit { .. }) => self.should_quit = true,
-            _ => {}
+            Some(HitTarget::MainPane { .. }) => {
+                self.last_rail_click = None;
+                self.tabs[self.active_tab].focus = PaneFocus::Main;
+            }
+            Some(HitTarget::DrawerPane { .. }) if self.drawer_is_visible() => {
+                self.last_rail_click = None;
+                self.tabs[self.active_tab].focus = PaneFocus::Drawer;
+            }
+            Some(HitTarget::SessionRail { .. }) => {
+                self.begin_rail_interaction(mouse, screen_width);
+            }
+            Some(HitTarget::NewTab { .. }) => {
+                self.last_rail_click = None;
+                self.add_tab(main_size)?;
+            }
+            Some(HitTarget::NewSession { .. }) => {
+                self.last_rail_click = None;
+                let size = if self.drawer_is_visible() {
+                    drawer_size
+                } else {
+                    main_size
+                };
+                self.add_session(size)?;
+            }
+            _ => {
+                self.last_rail_click = None;
+            }
         }
         Ok(())
     }
 
-    fn drag_to(&mut self, x: u16, y: u16, targets: &[HitTarget]) {
+    fn begin_rail_interaction(&mut self, mouse: MouseEvent, screen_width: u16) {
+        let now = std::time::Instant::now();
+        let double_click = self.last_rail_click.take().is_some_and(|previous| {
+            now.duration_since(previous.at) <= DOUBLE_CLICK_INTERVAL
+                && mouse.column.abs_diff(previous.column) <= 1
+                && mouse.row.abs_diff(previous.row) <= 1
+        });
+        if double_click {
+            self.toggle_drawer();
+            return;
+        }
+
+        self.last_rail_click = Some(RailClick {
+            at: now,
+            column: mouse.column,
+            row: mouse.row,
+        });
+        if !self.drawer_is_visible() {
+            return;
+        }
+        self.drag = Some(DragState::RailResize {
+            anchor_x: mouse.column,
+            anchor_width: self.drawer_width(screen_width),
+        });
+    }
+
+    fn toggle_drawer(&mut self) {
+        let tab = &mut self.tabs[self.active_tab];
+        if tab.drawer_open {
+            tab.drawer_open = false;
+            tab.focus = PaneFocus::Main;
+        } else if tab.ensure_drawer_session() {
+            tab.drawer_open = true;
+            tab.focus = PaneFocus::Drawer;
+        }
+    }
+
+    fn drag_to(&mut self, x: u16, y: u16, targets: &[HitTarget], screen_width: u16) {
+        self.last_rail_click = None;
+        if let Some(DragState::RailResize {
+            anchor_x,
+            anchor_width,
+        }) = self.drag
+        {
+            if self.active_tab().sessions.len() < 2 {
+                return;
+            }
+            let maximum = maximum_drawer_width(screen_width);
+            let minimum = MIN_PANE_WIDTH.min(maximum);
+            let width = i32::from(anchor_width) + i32::from(anchor_x) - i32::from(x);
+            let tab = &mut self.tabs[self.active_tab];
+            if !tab.ensure_drawer_session() {
+                return;
+            }
+            tab.drawer_width = u16::try_from(width.clamp(i32::from(minimum), i32::from(maximum)))
+                .expect("clamped drawer width fits u16");
+            debug_assert!(tab.drawer_open);
+            tab.focus = PaneFocus::Drawer;
+            return;
+        }
+
         let target = targets
             .iter()
             .find(|target| contains(target.area(), x, y))
@@ -278,14 +544,17 @@ impl App {
                 && index < self.tabs[tab].sessions.len()
                 && destination < self.tabs[tab].sessions.len() =>
             {
-                let sessions = &mut self.tabs[tab].sessions;
+                let tab = &mut self.tabs[tab];
                 if index != destination {
-                    let session = sessions.remove(index);
-                    sessions.insert(destination, session);
+                    let session = tab.sessions.remove(index);
+                    tab.sessions.insert(destination, session);
+                    tab.main_session = remap_moved_index(tab.main_session, index, destination);
+                    tab.drawer_session = tab
+                        .drawer_session
+                        .map(|selected| remap_moved_index(selected, index, destination));
                 }
-                self.tabs[tab].active_session = Some(destination);
                 self.drag = Some(DragState::Session {
-                    tab,
+                    tab: self.active_tab,
                     index: destination,
                 });
             }
@@ -311,14 +580,21 @@ impl App {
         });
         if over_session_rail {
             let tab = &mut self.tabs[self.active_tab];
-            let Some(active_session) = tab.active_session else {
-                return;
-            };
-            tab.active_session = Some(if forward {
-                active_session.saturating_add(1).min(tab.sessions.len() - 1)
+            let current = tab.selected_rail_session();
+            let excluded = tab.drawer_open.then_some(tab.main_session);
+            let next = if forward {
+                (current.saturating_add(1)..tab.sessions.len())
+                    .find(|index| Some(*index) != excluded)
             } else {
-                active_session.saturating_sub(1)
-            });
+                (0..current).rev().find(|index| Some(*index) != excluded)
+            };
+            if let Some(index) = next {
+                if tab.drawer_open {
+                    tab.select_drawer(index);
+                } else {
+                    tab.select_main(index);
+                }
+            }
         }
     }
 
@@ -326,207 +602,327 @@ impl App {
         self.should_quit
     }
 }
+const fn remap_moved_index(current: usize, source: usize, destination: usize) -> usize {
+    if current == source {
+        destination
+    } else if source < destination && current > source && current <= destination {
+        current - 1
+    } else if destination < source && current >= destination && current < source {
+        current + 1
+    } else {
+        current
+    }
+}
+
+const fn maximum_drawer_width(screen_width: u16) -> u16 {
+    screen_width
+        .saturating_sub(RAIL_WIDTH)
+        .saturating_sub(MIN_PANE_WIDTH)
+}
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        sync::Arc,
-        thread,
-        time::{Duration, Instant},
-    };
+    use std::sync::Arc;
 
     use super::*;
     use ratatui::{crossterm::event::KeyModifiers, layout::Rect};
 
+    const MAIN_SIZE: ViewportSize = ViewportSize::new(24, 60);
+    const DRAWER_SIZE: ViewportSize = ViewportSize::new(24, 35);
+
     #[test]
-    fn exited_session_is_removed_and_remaining_session_is_selected() {
-        let size = ViewportSize::new(24, 80);
-        let mut app = App::new(size).expect("spawn initial shell");
-        app.add_session(size).expect("spawn second shell");
+    fn creating_a_shell_while_closed_selects_it_as_the_main_shell() {
+        let mut app =
+            App::new(MAIN_SIZE, EventSender::disconnected()).expect("spawn initial shell");
+        let first = Arc::clone(&app.active_tab().sessions[0].parser);
+        app.add_session(MAIN_SIZE).expect("spawn second shell");
 
-        app.active_session_mut()
-            .expect("second shell is active")
-            .write(b"exit\r".to_vec())
-            .expect("exit second shell");
-        wait_for_session_count(&mut app, 1);
+        assert!(!app.drawer_is_visible());
+        assert_eq!(app.active_tab().main_session, 1);
+        assert_eq!(app.active_tab().drawer_session, Some(0));
+        assert!(Arc::ptr_eq(&app.active_tab().sessions[0].parser, &first));
+    }
 
-        assert_eq!(app.active_tab().active_session, Some(0));
+    #[test]
+    fn clicking_a_rail_icon_while_closed_switches_the_main_shell() {
+        let mut app = app_with_three_shells();
+        let first = Arc::clone(&app.active_tab().sessions[0].parser);
+        let targets = session_targets();
+
+        click(&mut app, &targets, 97, 1);
+
+        assert!(!app.drawer_is_visible());
+        assert_eq!(app.active_tab().main_session, 0);
+        assert!(Arc::ptr_eq(&app.focused_session_mut().parser, &first));
+    }
+
+    #[test]
+    fn clicking_a_rail_icon_while_open_switches_only_the_drawer_shell() {
+        let mut app = app_with_three_shells();
+        let targets = session_targets();
+        let main = Arc::clone(&app.active_tab().sessions[2].parser);
+        app.active_tab_mut().drawer_open = true;
+        app.active_tab_mut().focus = PaneFocus::Drawer;
+
+        click(&mut app, &targets, 97, 4);
+
+        assert_eq!(app.active_tab().main_session, 2);
+        assert_eq!(app.active_tab().drawer_session, Some(1));
+        assert!(Arc::ptr_eq(
+            &app.active_tab().sessions[app.active_tab().main_session].parser,
+            &main
+        ));
+        assert!(app.drawer_is_visible());
+    }
+
+    #[test]
+    fn selecting_the_main_shell_for_the_drawer_swaps_the_visible_shells() {
+        let mut app = app_with_three_shells();
+        let targets = session_targets();
+        app.active_tab_mut().drawer_open = true;
+        let previous_main = app.active_tab().main_session;
+        let previous_drawer = app.active_tab().drawer_session.unwrap();
+
+        click(&mut app, &targets, 97, 7);
+
+        assert_eq!(app.active_tab().main_session, previous_drawer);
+        assert_eq!(app.active_tab().drawer_session, Some(previous_main));
+        assert_ne!(
+            app.active_tab().drawer_session,
+            Some(app.active_tab().main_session)
+        );
+    }
+
+    #[test]
+    fn clicking_each_pane_routes_input_focus_to_its_shell() {
+        let mut app = app_with_three_shells();
+        app.active_tab_mut().drawer_open = true;
+        app.active_tab_mut().focus = PaneFocus::Drawer;
+        let main_index = app.active_tab().main_session;
+        let drawer_index = app.active_tab().drawer_session.unwrap();
+        let main = Arc::clone(&app.active_tab().sessions[main_index].parser);
+        let drawer = Arc::clone(&app.active_tab().sessions[drawer_index].parser);
+        let targets = [
+            HitTarget::MainPane {
+                area: Rect::new(0, 0, 55, 24),
+            },
+            HitTarget::DrawerPane {
+                area: Rect::new(60, 0, 40, 24),
+            },
+        ];
+
+        click(&mut app, &targets, 10, 10);
+        assert!(Arc::ptr_eq(&app.focused_session_mut().parser, &main));
+        click(&mut app, &targets, 70, 10);
+        assert!(Arc::ptr_eq(&app.focused_session_mut().parser, &drawer));
+    }
+
+    #[test]
+    fn exiting_the_main_shell_promotes_a_remaining_shell() {
+        let mut app = app_with_three_shells();
+        app.active_tab_mut().drawer_open = true;
+        let exiting = app.active_tab().main_session;
+        app.active_tab_mut().sessions[exiting].mark_finished();
+
+        app.remove_exited_sessions();
+
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.active_tab().sessions.len(), 2);
+        assert!(app.active_tab().main_session < 2);
+        assert_ne!(
+            app.active_tab().drawer_session,
+            Some(app.active_tab().main_session)
+        );
         assert!(!app.should_quit());
     }
 
     #[test]
-    fn empty_tabs_close_and_the_last_tab_exits_shunt() {
-        let size = ViewportSize::new(24, 80);
-        let mut app = App::new(size).expect("spawn first tab");
-        app.add_tab(size).expect("spawn second tab");
-        app.add_tab(size).expect("spawn third tab");
+    fn a_tab_closes_only_after_all_of_its_shells_exit() {
+        let mut app = app_with_three_shells();
+        for session in &mut app.active_tab_mut().sessions {
+            session.mark_finished();
+        }
 
-        app.tabs[0].sessions[0]
-            .write(b"exit\r".to_vec())
-            .expect("exit inactive first tab");
-        wait_for_tab_count(&mut app, 2);
-        assert_eq!(app.active_tab, 1);
-        assert!(app.active_tab().title.starts_with("3 "));
+        app.remove_exited_sessions();
 
-        app.active_session_mut()
-            .expect("third tab is active")
-            .write(b"exit\r".to_vec())
-            .expect("exit active third tab");
-        wait_for_tab_count(&mut app, 1);
-        assert_eq!(app.active_tab, 0);
-        assert!(app.active_tab().title.starts_with("2 "));
-
-        app.active_session_mut()
-            .expect("second tab is active")
-            .write(b"exit\r".to_vec())
-            .expect("exit final tab");
-        wait_for_tab_count(&mut app, 0);
+        assert!(app.tabs.is_empty());
         assert!(app.should_quit());
     }
 
     #[test]
-    fn mouse_wheel_reaches_overflowed_tabs_and_sessions() {
-        let size = ViewportSize::new(24, 80);
-        let mut app = App::new(size).expect("spawn first tab");
-        app.add_tab(size).expect("spawn second tab");
-        app.add_tab(size).expect("spawn third tab");
-        let tab_strip = [HitTarget::TabStrip {
-            area: ratatui::layout::Rect::new(0, 23, 75, 1),
+    fn each_tab_preserves_contextual_shell_and_drawer_state() {
+        let mut app = app_with_three_shells();
+        app.active_tab_mut().drawer_open = true;
+        app.active_tab_mut().drawer_width = 33;
+        app.active_tab_mut().select_drawer(1);
+        app.add_tab(MAIN_SIZE).expect("spawn second tab");
+
+        assert!(!app.drawer_is_visible());
+        assert_eq!(app.active_tab().sessions.len(), 1);
+
+        app.active_tab = 0;
+        assert!(app.drawer_is_visible());
+        assert_eq!(app.drawer_width(100), 33);
+        assert_eq!(app.active_tab().main_session, 2);
+        assert_eq!(app.active_tab().drawer_session, Some(1));
+    }
+
+    #[test]
+    fn double_clicking_the_rail_toggles_the_drawer() {
+        let mut app = app_with_three_shells();
+        let targets = [HitTarget::SessionRail {
+            area: Rect::new(95, 12, 5, 9),
         }];
 
-        app.scroll(1, 23, &tab_strip, false);
-        app.scroll(1, 23, &tab_strip, false);
-        assert_eq!(app.active_tab, 0);
-        app.scroll(1, 23, &tab_strip, true);
-        app.scroll(1, 23, &tab_strip, true);
-        assert_eq!(app.active_tab, 2);
+        click(&mut app, &targets, 97, 13);
+        click(&mut app, &targets, 97, 13);
+        assert!(app.drawer_is_visible());
 
-        app.add_session(size).expect("spawn second session");
-        app.add_session(size).expect("spawn third session");
-        let session_rail = [HitTarget::SessionRail {
-            area: ratatui::layout::Rect::new(75, 0, 5, 24),
+        app.last_rail_click = None;
+        let open_targets = [HitTarget::SessionRail {
+            area: Rect::new(55, 12, 5, 9),
+        }];
+        click(&mut app, &open_targets, 57, 13);
+        click(&mut app, &open_targets, 57, 13);
+        assert!(!app.drawer_is_visible());
+    }
+
+    #[test]
+    fn dragging_the_closed_rail_does_not_open_the_drawer() {
+        let mut app = app_with_three_shells();
+        let targets = [HitTarget::SessionRail {
+            area: Rect::new(95, 12, 5, 9),
+        }];
+        let initial_width = app.drawer_width(100);
+
+        app.handle_mouse(
+            mouse(MouseEventKind::Down(MouseButton::Left), 97, 13),
+            &targets,
+            MAIN_SIZE,
+            DRAWER_SIZE,
+            100,
+        )
+        .unwrap();
+        app.handle_mouse(
+            mouse(MouseEventKind::Drag(MouseButton::Left), 87, 13),
+            &targets,
+            MAIN_SIZE,
+            DRAWER_SIZE,
+            100,
+        )
+        .unwrap();
+
+        assert!(!app.drawer_is_visible());
+        assert_eq!(app.drawer_width(100), initial_width);
+        assert!(app.drag.is_none());
+        assert!(app.last_rail_click.is_none());
+    }
+
+    #[test]
+    fn dragging_the_relocated_rail_updates_before_mouse_release() {
+        let mut app = app_with_three_shells();
+        app.active_tab_mut().drawer_open = true;
+        let targets = [HitTarget::SessionRail {
+            area: Rect::new(55, 12, 5, 9),
         }];
 
-        app.scroll(77, 1, &session_rail, false);
-        app.scroll(77, 1, &session_rail, false);
-        assert_eq!(app.active_tab().active_session, Some(0));
-        app.scroll(77, 1, &session_rail, true);
-        app.scroll(77, 1, &session_rail, true);
-        assert_eq!(app.active_tab().active_session, Some(2));
+        app.handle_mouse(
+            mouse(MouseEventKind::Down(MouseButton::Left), 57, 13),
+            &targets,
+            MAIN_SIZE,
+            DRAWER_SIZE,
+            100,
+        )
+        .unwrap();
+        app.handle_mouse(
+            mouse(MouseEventKind::Drag(MouseButton::Left), 52, 13),
+            &targets,
+            MAIN_SIZE,
+            DRAWER_SIZE,
+            100,
+        )
+        .unwrap();
+        assert_eq!(app.drawer_width(100), 45);
+
+        app.handle_mouse(
+            mouse(MouseEventKind::Drag(MouseButton::Left), 47, 13),
+            &targets,
+            MAIN_SIZE,
+            DRAWER_SIZE,
+            100,
+        )
+        .unwrap();
+        assert_eq!(app.drawer_width(100), 50);
+        assert_eq!(RAIL_WIDTH, 5);
     }
 
     #[test]
-    fn dragging_a_tab_moves_it_and_keeps_it_active() {
-        let size = ViewportSize::new(24, 80);
-        let mut app = App::new(size).expect("spawn first tab");
-        app.add_tab(size).expect("spawn second tab");
-        app.add_tab(size).expect("spawn third tab");
-        let targets = [
-            HitTarget::Tab {
-                index: 0,
-                area: Rect::new(0, 23, 8, 1),
-            },
-            HitTarget::Tab {
-                index: 1,
-                area: Rect::new(8, 23, 8, 1),
-            },
-            HitTarget::Tab {
-                index: 2,
-                area: Rect::new(16, 23, 8, 1),
-            },
-        ];
+    fn dragging_a_rail_icon_remaps_both_shell_selections() {
+        let mut app = app_with_three_shells();
+        let selected = Arc::clone(&app.active_tab().sessions[2].parser);
+        let targets = session_targets();
 
         app.handle_mouse(
-            mouse(MouseEventKind::Down(MouseButton::Left), 1, 23),
+            mouse(MouseEventKind::Down(MouseButton::Left), 97, 7),
             &targets,
-            size,
+            MAIN_SIZE,
+            DRAWER_SIZE,
+            100,
         )
         .unwrap();
         app.handle_mouse(
-            mouse(MouseEventKind::Drag(MouseButton::Left), 17, 23),
+            mouse(MouseEventKind::Drag(MouseButton::Left), 97, 1),
             &targets,
-            size,
+            MAIN_SIZE,
+            DRAWER_SIZE,
+            100,
         )
         .unwrap();
 
-        assert!(app.tabs[0].title.starts_with("2 "));
-        assert!(app.tabs[1].title.starts_with("3 "));
-        assert!(app.tabs[2].title.starts_with("1 "));
-        assert_eq!(app.active_tab, 2);
-        assert_eq!(app.dragged_tab_index(), Some(2));
-
-        app.handle_mouse(
-            mouse(MouseEventKind::Up(MouseButton::Left), 17, 23),
-            &targets,
-            size,
-        )
-        .unwrap();
-        assert_eq!(app.dragged_tab_index(), None);
+        assert_eq!(app.active_tab().main_session, 0);
+        assert_eq!(app.active_tab().drawer_session, Some(1));
+        assert!(Arc::ptr_eq(&app.active_tab().sessions[0].parser, &selected));
     }
 
-    #[test]
-    fn dragging_a_rail_icon_moves_its_session_and_keeps_it_active() {
-        let size = ViewportSize::new(24, 80);
-        let mut app = App::new(size).expect("spawn first session");
-        app.add_session(size).expect("spawn second session");
-        app.add_session(size).expect("spawn third session");
-        let third_parser = Arc::clone(&app.tabs[0].sessions[2].parser);
-        let targets = [
+    fn app_with_three_shells() -> App {
+        let mut app =
+            App::new(MAIN_SIZE, EventSender::disconnected()).expect("spawn initial shell");
+        app.add_session(MAIN_SIZE).expect("spawn second shell");
+        app.add_session(MAIN_SIZE).expect("spawn third shell");
+        app
+    }
+
+    fn session_targets() -> [HitTarget; 3] {
+        [
             HitTarget::Session {
                 index: 0,
-                area: Rect::new(75, 0, 5, 3),
+                area: Rect::new(95, 0, 5, 3),
             },
             HitTarget::Session {
                 index: 1,
-                area: Rect::new(75, 3, 5, 3),
+                area: Rect::new(95, 3, 5, 3),
             },
             HitTarget::Session {
                 index: 2,
-                area: Rect::new(75, 6, 5, 3),
+                area: Rect::new(95, 6, 5, 3),
             },
-        ];
-
-        app.handle_mouse(
-            mouse(MouseEventKind::Down(MouseButton::Left), 77, 7),
-            &targets,
-            size,
-        )
-        .unwrap();
-        app.handle_mouse(
-            mouse(MouseEventKind::Drag(MouseButton::Left), 77, 1),
-            &targets,
-            size,
-        )
-        .unwrap();
-
-        assert!(Arc::ptr_eq(&app.tabs[0].sessions[0].parser, &third_parser));
-        assert_eq!(app.active_tab().active_session, Some(0));
-        assert_eq!(app.dragged_session_index(), Some(0));
-
-        app.handle_mouse(
-            mouse(MouseEventKind::Up(MouseButton::Left), 77, 1),
-            &targets,
-            size,
-        )
-        .unwrap();
-        assert_eq!(app.dragged_session_index(), None);
+        ]
     }
 
-    #[test]
-    fn simultaneous_exits_select_the_adjacent_retained_session() {
-        let size = ViewportSize::new(24, 80);
-        let mut app = App::new(size).expect("spawn first session");
-        app.add_session(size).expect("spawn second session");
-        app.add_session(size).expect("spawn third session");
-        app.add_session(size).expect("spawn fourth session");
-        app.tabs[0].active_session = Some(1);
-
-        app.tabs[0].sessions[0].mark_finished();
-        app.tabs[0].sessions[1].mark_finished();
-        app.remove_exited_sessions();
-
-        assert_eq!(app.active_tab().sessions.len(), 2);
-        assert_eq!(app.active_tab().active_session, Some(0));
+    fn click(app: &mut App, targets: &[HitTarget], column: u16, row: u16) {
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            app.handle_mouse(
+                mouse(kind, column, row),
+                targets,
+                MAIN_SIZE,
+                DRAWER_SIZE,
+                100,
+            )
+            .unwrap();
+        }
     }
 
     fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
@@ -536,25 +932,5 @@ mod tests {
             row,
             modifiers: KeyModifiers::NONE,
         }
-    }
-
-    fn wait_for_session_count(app: &mut App, expected: usize) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while app.active_tab().sessions.len() != expected && Instant::now() < deadline {
-            app.remove_exited_sessions();
-            thread::sleep(Duration::from_millis(10));
-        }
-        app.remove_exited_sessions();
-        assert_eq!(app.active_tab().sessions.len(), expected);
-    }
-
-    fn wait_for_tab_count(app: &mut App, expected: usize) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while app.tabs.len() != expected && Instant::now() < deadline {
-            app.remove_exited_sessions();
-            thread::sleep(Duration::from_millis(10));
-        }
-        app.remove_exited_sessions();
-        assert_eq!(app.tabs.len(), expected);
     }
 }

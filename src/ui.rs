@@ -2,15 +2,17 @@ use ratatui::{
     Frame,
     layout::{Alignment, Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
-    text::{Line, Span},
-    widgets::{Block, Paragraph},
+    text::Line,
+    widgets::{Block, Borders, Paragraph},
 };
 use tui_term::widget::PseudoTerminal;
 
-use crate::{app::App, session::ViewportSize};
+use crate::{
+    app::{App, RAIL_WIDTH},
+    session::ViewportSize,
+};
 
 const TAB_BAR_HEIGHT: u16 = 1;
-const RAIL_WIDTH: u16 = 5;
 const RAIL_ITEM_HEIGHT: u16 = 3;
 const ACTION_WIDTH: u16 = 3;
 
@@ -23,29 +25,29 @@ const DRAG: Color = Color::Rgb(230, 183, 92);
 const DRAG_SURFACE: Color = Color::Rgb(65, 55, 36);
 const TEXT: Color = Color::Rgb(218, 224, 232);
 const MUTED: Color = Color::Rgb(105, 116, 132);
-const DANGER: Color = Color::Rgb(205, 112, 105);
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum HitTarget {
+    MainPane { area: Rect },
+    DrawerPane { area: Rect },
     Tab { index: usize, area: Rect },
     TabStrip { area: Rect },
     NewTab { area: Rect },
     Session { index: usize, area: Rect },
     NewSession { area: Rect },
     SessionRail { area: Rect },
-    Quit { area: Rect },
 }
 
 impl HitTarget {
     pub(crate) const fn area(self) -> Rect {
         match self {
-            Self::Tab { area, .. }
+            Self::MainPane { area }
+            | Self::DrawerPane { area }
+            | Self::Tab { area, .. }
             | Self::TabStrip { area }
             | Self::NewTab { area }
             | Self::Session { area, .. }
             | Self::SessionRail { area }
-            | Self::NewSession { area }
-            | Self::Quit { area } => area,
+            | Self::NewSession { area } => area,
         }
     }
 
@@ -58,29 +60,85 @@ pub(crate) fn render(frame: &mut Frame<'_>, app: &App) -> Vec<HitTarget> {
     let area = frame.area();
     let [content, tab_bar] =
         Layout::vertical([Constraint::Fill(1), Constraint::Length(TAB_BAR_HEIGHT)]).areas(area);
-    let [terminal, upper_rail] =
-        Layout::horizontal([Constraint::Fill(1), Constraint::Length(RAIL_WIDTH)]).areas(content);
-    let [bottom_bar, lower_rail] =
-        Layout::horizontal([Constraint::Fill(1), Constraint::Length(RAIL_WIDTH)]).areas(tab_bar);
-    let rail = Rect::new(
-        upper_rail.x,
-        upper_rail.y,
-        upper_rail.width,
-        upper_rail.height.saturating_add(lower_rail.height),
-    );
+    let drawer_width = app.drawer_width(area.width);
+    let (main, drawer, rail, bottom_bar, drawer_bottom) = if app.drawer_is_visible() {
+        let [main, upper_rail, drawer] = Layout::horizontal([
+            Constraint::Fill(1),
+            Constraint::Length(RAIL_WIDTH),
+            Constraint::Length(drawer_width),
+        ])
+        .areas(content);
+        let [bottom_bar, lower_rail, drawer_bottom] = Layout::horizontal([
+            Constraint::Fill(1),
+            Constraint::Length(RAIL_WIDTH),
+            Constraint::Length(drawer_width),
+        ])
+        .areas(tab_bar);
+        (
+            main,
+            Some(drawer),
+            Rect::new(
+                upper_rail.x,
+                upper_rail.y,
+                upper_rail.width,
+                upper_rail.height.saturating_add(lower_rail.height),
+            ),
+            bottom_bar,
+            Some(drawer_bottom),
+        )
+    } else {
+        let [main, upper_rail] =
+            Layout::horizontal([Constraint::Fill(1), Constraint::Length(RAIL_WIDTH)])
+                .areas(content);
+        let [bottom_bar, lower_rail] =
+            Layout::horizontal([Constraint::Fill(1), Constraint::Length(RAIL_WIDTH)])
+                .areas(tab_bar);
+        (
+            main,
+            None,
+            Rect::new(
+                upper_rail.x,
+                upper_rail.y,
+                upper_rail.width,
+                upper_rail.height.saturating_add(lower_rail.height),
+            ),
+            bottom_bar,
+            None,
+        )
+    };
 
-    frame.render_widget(Block::new().style(Style::new().bg(CANVAS)), terminal);
-    if terminal.width > 0
-        && terminal.height > 0
-        && let Some(active_session) = app.active_tab().active_session
-    {
-        let parser = app.active_tab().sessions[active_session].parser.read();
-        frame.render_widget(PseudoTerminal::new(parser.screen()), terminal);
+    frame.render_widget(Block::new().style(Style::new().bg(CANVAS)), main);
+    if main.width > 0 && main.height > 0 {
+        let tab = app.active_tab();
+        let parser = tab.sessions[tab.main_session].parser.read();
+        frame.render_widget(PseudoTerminal::new(parser.screen()), main);
     }
 
-    let mut targets = render_tabs(frame, app, bottom_bar);
+    let mut targets = vec![HitTarget::MainPane { area: main }];
+    if let Some(drawer) = drawer {
+        frame.render_widget(Block::new().style(Style::new().bg(CANVAS)), drawer);
+        if drawer.width > 0
+            && drawer.height > 0
+            && let Some(index) = app.active_tab().drawer_session
+        {
+            let parser = app.active_tab().sessions[index].parser.read();
+            frame.render_widget(PseudoTerminal::new(parser.screen()), drawer);
+        }
+        targets.push(HitTarget::DrawerPane { area: drawer });
+    }
+
+    targets.extend(render_tabs(frame, app, bottom_bar));
+    if let Some(drawer_bottom) = drawer_bottom {
+        frame.render_widget(Block::new().style(Style::new().bg(CHROME)), drawer_bottom);
+    }
     targets.extend(render_rail(frame, app, rail));
     targets
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PaneSizes {
+    pub(crate) main: ViewportSize,
+    pub(crate) drawer: ViewportSize,
 }
 
 pub(crate) fn viewport_size(area: Rect) -> ViewportSize {
@@ -88,6 +146,23 @@ pub(crate) fn viewport_size(area: Rect) -> ViewportSize {
         area.height.saturating_sub(TAB_BAR_HEIGHT),
         area.width.saturating_sub(RAIL_WIDTH),
     )
+}
+
+pub(crate) fn pane_sizes(area: Rect, app: &App) -> PaneSizes {
+    let rows = area.height.saturating_sub(TAB_BAR_HEIGHT);
+    let workspace_columns = area.width.saturating_sub(RAIL_WIDTH);
+    let drawer_width = app.drawer_width(area.width);
+    PaneSizes {
+        main: ViewportSize::new(
+            rows,
+            workspace_columns.saturating_sub(if app.drawer_is_visible() {
+                drawer_width
+            } else {
+                0
+            }),
+        ),
+        drawer: ViewportSize::new(rows, drawer_width),
+    }
 }
 
 pub(crate) const fn contains(area: Rect, x: u16, y: u16) -> bool {
@@ -184,20 +259,23 @@ fn render_tabs(frame: &mut Frame<'_>, app: &App, area: Rect) -> Vec<HitTarget> {
 }
 
 fn render_rail(frame: &mut Frame<'_>, app: &App, area: Rect) -> Vec<HitTarget> {
-    frame.render_widget(Block::new().style(Style::new().bg(RAIL)), area);
+    frame.render_widget(
+        Block::new()
+            .borders(Borders::LEFT)
+            .border_style(Style::new().fg(MUTED))
+            .style(Style::new().bg(RAIL)),
+        area,
+    );
     if area.width == 0 || area.height == 0 {
         return Vec::new();
     }
 
     let tab = app.active_tab();
-    let reserved = RAIL_ITEM_HEIGHT.saturating_mul(2);
+    let reserved = RAIL_ITEM_HEIGHT;
     let visible_slots = area.height.saturating_sub(reserved) / RAIL_ITEM_HEIGHT;
     let visible_slots = visible_slots as usize;
-    let first_visible = tab
-        .active_session
-        .unwrap_or_default()
-        .saturating_add(1)
-        .saturating_sub(visible_slots);
+    let selected = tab.selected_rail_session();
+    let first_visible = selected.saturating_add(1).saturating_sub(visible_slots);
 
     let mut targets = Vec::new();
     let mut y = area.y;
@@ -209,7 +287,7 @@ fn render_rail(frame: &mut Frame<'_>, app: &App, area: Rect) -> Vec<HitTarget> {
         .take(visible_slots)
     {
         let item_area = Rect::new(area.x, y, area.width, RAIL_ITEM_HEIGHT);
-        let active = tab.active_session == Some(index);
+        let active = selected == index;
         let dragging = app.dragged_session_index() == Some(index);
         let icon = session.icon();
         let foreground = if session.is_finished() {
@@ -225,22 +303,12 @@ fn render_rail(frame: &mut Frame<'_>, app: &App, area: Rect) -> Vec<HitTarget> {
         y = y.saturating_add(RAIL_ITEM_HEIGHT);
     }
 
-    if y.saturating_add(RAIL_ITEM_HEIGHT) <= area.bottom().saturating_sub(RAIL_ITEM_HEIGHT) {
+    if y.saturating_add(RAIL_ITEM_HEIGHT) <= area.bottom() {
         let plus_area = Rect::new(area.x, y, area.width, RAIL_ITEM_HEIGHT);
         render_rail_item(frame, plus_area, "+", ACTIVE, false, false);
         targets.push(HitTarget::NewSession { area: plus_area });
     }
 
-    if area.height >= RAIL_ITEM_HEIGHT {
-        let quit_area = Rect::new(
-            area.x,
-            area.bottom().saturating_sub(RAIL_ITEM_HEIGHT),
-            area.width,
-            RAIL_ITEM_HEIGHT,
-        );
-        render_rail_item(frame, quit_area, "×", DANGER, false, false);
-        targets.push(HitTarget::Quit { area: quit_area });
-    }
     targets.push(HitTarget::SessionRail { area });
 
     targets
@@ -261,24 +329,26 @@ fn render_rail_item(
     } else {
         RAIL
     };
-    frame.render_widget(Block::new().style(Style::new().bg(background)), area);
+    let edge = if dragging {
+        DRAG
+    } else if active {
+        ACTIVE
+    } else {
+        MUTED
+    };
+    frame.render_widget(
+        Block::new()
+            .borders(Borders::LEFT)
+            .border_style(Style::new().fg(edge))
+            .style(Style::new().bg(background)),
+        area,
+    );
 
-    if (active || dragging) && area.width > 0 {
-        let marker = Rect::new(area.x, area.y, 1, area.height);
-        let marker_color = if dragging { DRAG } else { ACTIVE };
-        frame.render_widget(
-            Paragraph::new(Span::styled(
-                "▌",
-                Style::new().fg(marker_color).bg(background),
-            )),
-            marker,
-        );
-    }
-
+    let content_y = area.y.saturating_add(area.height.saturating_sub(1) / 2);
     let glyph_area = Rect::new(
         area.x,
-        area.y.saturating_add(area.height.saturating_sub(1) / 2),
-        area.width,
+        content_y,
+        RAIL_WIDTH.min(area.width),
         1.min(area.height),
     );
     frame.render_widget(
@@ -292,14 +362,54 @@ fn render_rail_item(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::EventSender;
     use ratatui::{Terminal, backend::TestBackend};
 
     #[test]
-    fn viewport_reserves_bottom_bar_and_right_rail() {
+    fn viewport_reserves_bottom_bar_and_closed_right_rail() {
         assert_eq!(
             viewport_size(Rect::new(0, 0, 100, 30)),
             ViewportSize::new(29, 95)
         );
+    }
+
+    #[test]
+    fn open_drawer_reduces_only_the_main_viewport() {
+        let mut app = App::new(ViewportSize::new(29, 95), EventSender::disconnected())
+            .expect("spawn main shell for layout test");
+        open_drawer(&mut app);
+
+        assert_eq!(
+            pane_sizes(Rect::new(0, 0, 100, 30), &app),
+            PaneSizes {
+                main: ViewportSize::new(29, 55),
+                drawer: ViewportSize::new(29, 40),
+            }
+        );
+    }
+
+    #[test]
+    fn open_drawer_places_the_rail_between_main_and_drawer() {
+        let mut app = App::new(ViewportSize::new(29, 95), EventSender::disconnected())
+            .expect("spawn main shell for render test");
+        open_drawer(&mut app);
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut targets = Vec::new();
+
+        terminal
+            .draw(|frame| targets = render(frame, &app))
+            .unwrap();
+
+        assert!(targets.contains(&HitTarget::MainPane {
+            area: Rect::new(0, 0, 55, 29)
+        }));
+        assert!(targets.contains(&HitTarget::SessionRail {
+            area: Rect::new(55, 0, 5, 30)
+        }));
+        assert!(targets.contains(&HitTarget::DrawerPane {
+            area: Rect::new(60, 0, 40, 29)
+        }));
     }
 
     #[test]
@@ -318,7 +428,9 @@ mod tests {
         let mut terminal = Terminal::new(backend).unwrap();
 
         let rendered = terminal
-            .draw(|frame| render_rail_item(frame, frame.area(), "P", color, false, false))
+            .draw(|frame| {
+                render_rail_item(frame, frame.area(), "P", color, false, false);
+            })
             .unwrap();
         let glyph = &rendered.buffer[(2, 1)];
 
@@ -333,14 +445,67 @@ mod tests {
         let mut terminal = Terminal::new(backend).unwrap();
 
         let rendered = terminal
-            .draw(|frame| render_rail_item(frame, frame.area(), "P", TEXT, true, true))
+            .draw(|frame| {
+                render_rail_item(frame, frame.area(), "P", TEXT, true, true);
+            })
             .unwrap();
         let marker = &rendered.buffer[(0, 0)];
         let glyph = &rendered.buffer[(2, 1)];
 
-        assert_eq!(marker.symbol(), "▌");
+        assert_eq!(marker.symbol(), "│");
         assert_eq!(marker.fg, DRAG);
         assert_eq!(marker.bg, DRAG_SURFACE);
         assert_eq!(glyph.bg, DRAG_SURFACE);
+    }
+
+    #[test]
+    fn rail_has_no_quit_control() {
+        let app = App::new(ViewportSize::new(29, 95), EventSender::disconnected())
+            .expect("spawn shell for rail test");
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        let rendered = terminal
+            .draw(|frame| {
+                let _ = render(frame, &app);
+            })
+            .unwrap();
+
+        for y in 0..30 {
+            for x in 95..100 {
+                assert_ne!(rendered.buffer[(x, y)].symbol(), "×");
+            }
+        }
+    }
+
+    fn open_drawer(app: &mut App) {
+        use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+        let main_size = ViewportSize::new(29, 95);
+        let drawer_size = ViewportSize::new(29, 40);
+        app.add_session(main_size).expect("spawn second shell");
+        let targets = [HitTarget::SessionRail {
+            area: Rect::new(95, 12, 5, 9),
+        }];
+        for _ in 0..2 {
+            for kind in [
+                MouseEventKind::Down(MouseButton::Left),
+                MouseEventKind::Up(MouseButton::Left),
+            ] {
+                app.handle_mouse(
+                    MouseEvent {
+                        kind,
+                        column: 97,
+                        row: 13,
+                        modifiers: KeyModifiers::NONE,
+                    },
+                    &targets,
+                    main_size,
+                    drawer_size,
+                    100,
+                )
+                .unwrap();
+            }
+        }
     }
 }

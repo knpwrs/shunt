@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     env,
     ffi::OsStr,
     io::{self, Read, Write},
@@ -12,10 +13,47 @@ use std::{
     time::Duration,
 };
 
-use crate::icons::{self, ProcessIcon};
+use crate::{
+    icons::{self, ProcessIcon},
+    runtime::EventSender,
+};
 use parking_lot::RwLock;
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct SessionId(u64);
+
+impl SessionId {
+    pub(crate) const fn new(value: u64) -> Self {
+        Self(value)
+    }
+}
+
+struct DirtySignal {
+    session: SessionId,
+    dirty: AtomicBool,
+    events: EventSender,
+}
+
+impl DirtySignal {
+    fn new(session: SessionId, events: EventSender) -> Self {
+        Self {
+            session,
+            dirty: AtomicBool::new(true),
+            events,
+        }
+    }
+
+    fn mark(&self) {
+        if !self.dirty.swap(true, Ordering::AcqRel) {
+            self.events.pty_dirty(self.session);
+        }
+    }
+
+    fn begin_render(&self) {
+        self.dirty.store(false, Ordering::Release);
+    }
+}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ViewportSize {
     pub(crate) rows: u16,
@@ -23,10 +61,10 @@ pub(crate) struct ViewportSize {
 }
 
 impl ViewportSize {
-    pub(crate) fn new(rows: u16, cols: u16) -> Self {
+    pub(crate) const fn new(rows: u16, cols: u16) -> Self {
         Self {
-            rows: rows.max(1),
-            cols: cols.max(1),
+            rows: if rows == 0 { 1 } else { rows },
+            cols: if cols == 0 { 1 } else { cols },
         }
     }
 
@@ -93,6 +131,7 @@ impl TerminalCallbacks {
 }
 
 pub(crate) struct Session {
+    id: SessionId,
     pub(crate) parser: Arc<RwLock<vt100::Parser<TerminalCallbacks>>>,
     pub(crate) label: String,
     icon: ProcessIcon,
@@ -106,10 +145,16 @@ pub(crate) struct Session {
     killer: Box<dyn ChildKiller + Send + Sync>,
     exited: Arc<AtomicBool>,
     unusable: Arc<AtomicBool>,
+    dirty: Arc<DirtySignal>,
+    size: Cell<ViewportSize>,
 }
 
 impl Session {
-    pub(crate) fn spawn(size: ViewportSize) -> io::Result<Self> {
+    pub(crate) fn spawn(
+        id: SessionId,
+        size: ViewportSize,
+        events: EventSender,
+    ) -> io::Result<Self> {
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(size.as_pty())
@@ -135,6 +180,7 @@ impl Session {
         drop(pair.slave);
         let exited = Arc::new(AtomicBool::new(false));
         let unusable = Arc::new(AtomicBool::new(false));
+        let dirty = Arc::new(DirtySignal::new(id, events.clone()));
         let (input_sender, input_receiver) = mpsc::sync_channel::<Vec<u8>>(WRITE_QUEUE_CAPACITY);
         let (reply_sender, reply_receiver) = mpsc::sync_channel::<Vec<u8>>(WRITE_QUEUE_CAPACITY);
         let parser = Arc::new(RwLock::new(vt100::Parser::new_with_callbacks(
@@ -148,29 +194,35 @@ impl Session {
         )));
 
         let unusable_after_write = Arc::clone(&unusable);
+        let events_after_write = events.clone();
         thread::spawn(move || {
             if write_messages(&mut writer, input_receiver, reply_receiver).is_err() {
                 unusable_after_write.store(true, Ordering::Release);
+                events_after_write.process_changed();
             }
         });
 
         let parser_for_reader = Arc::clone(&parser);
         let unusable_after_read = Arc::clone(&unusable);
+        let dirty_after_read = Arc::clone(&dirty);
+        let events_after_read = events.clone();
         thread::spawn(move || {
             let mut bytes = [0_u8; 8192];
             loop {
                 match reader.read(&mut bytes) {
                     Ok(0) => {
                         unusable_after_read.store(true, Ordering::Release);
+                        events_after_read.process_changed();
                         break;
                     }
                     Ok(count) => {
-                        let mut parser = parser_for_reader.write();
-                        parser.process(&bytes[..count]);
+                        parser_for_reader.write().process(&bytes[..count]);
+                        dirty_after_read.mark();
                     }
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                     Err(_) => {
                         unusable_after_read.store(true, Ordering::Release);
+                        events_after_read.process_changed();
                         break;
                     }
                 }
@@ -179,15 +231,20 @@ impl Session {
 
         let exited_after_wait = Arc::clone(&exited);
         let unusable_after_wait = Arc::clone(&unusable);
-        thread::spawn(move || match child.wait() {
-            Ok(_) => exited_after_wait.store(true, Ordering::Release),
-            Err(_) => unusable_after_wait.store(true, Ordering::Release),
+        let events_after_wait = events;
+        thread::spawn(move || {
+            match child.wait() {
+                Ok(_) => exited_after_wait.store(true, Ordering::Release),
+                Err(_) => unusable_after_wait.store(true, Ordering::Release),
+            }
+            events_after_wait.process_changed();
         });
 
         let label = default_shell_name();
         let icon = icons::for_process(&label);
 
         Ok(Self {
+            id,
             parser,
             label: label.clone(),
             icon,
@@ -201,14 +258,16 @@ impl Session {
             killer,
             exited,
             unusable,
+            dirty,
+            size: Cell::new(size),
         })
     }
-
     pub(crate) fn write(&self, bytes: Vec<u8>) -> io::Result<()> {
         match self.sender.try_send(bytes) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(_)) => {
                 self.unusable.store(true, Ordering::Release);
+                self.dirty.events.process_changed();
                 Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
                     "terminal writer queue is full",
@@ -216,6 +275,7 @@ impl Session {
             }
             Err(TrySendError::Disconnected(_)) => {
                 self.unusable.store(true, Ordering::Release);
+                self.dirty.events.process_changed();
                 Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
                     "terminal writer stopped",
@@ -225,6 +285,9 @@ impl Session {
     }
 
     pub(crate) fn resize(&self, size: ViewportSize) -> io::Result<()> {
+        if self.size.get() == size {
+            return Ok(());
+        }
         self.parser
             .write()
             .screen_mut()
@@ -236,12 +299,23 @@ impl Session {
             .map_err(|error| io::Error::other(error.to_string()));
         if result.is_err() {
             self.unusable.store(true, Ordering::Release);
+            self.dirty.events.process_changed();
+        } else {
+            self.size.set(size);
         }
         result
     }
 
     pub(crate) fn is_finished(&self) -> bool {
         self.exited.load(Ordering::Acquire) || self.unusable.load(Ordering::Acquire)
+    }
+
+    pub(crate) const fn id(&self) -> SessionId {
+        self.id
+    }
+
+    pub(crate) fn begin_render(&self) {
+        self.dirty.begin_render();
     }
 
     pub(crate) fn application_cursor(&self) -> bool {
@@ -256,11 +330,13 @@ impl Session {
         self.icon
     }
 
-    pub(crate) fn update_application(&mut self, application: &str) {
-        if self.application != application {
-            self.icon = icons::for_process(application);
-            application.clone_into(&mut self.application);
+    pub(crate) fn update_application(&mut self, application: &str) -> bool {
+        if self.application == application {
+            return false;
         }
+        self.icon = icons::for_process(application);
+        application.clone_into(&mut self.application);
+        true
     }
 
     #[cfg(unix)]
@@ -430,6 +506,7 @@ fn default_shell_name() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::{AppEvent, EventQueue};
 
     #[test]
     fn terminal_status_queries_receive_protocol_responses() {
@@ -469,6 +546,32 @@ mod tests {
         parser.process(b"\x1b[5n\x1b[5n");
 
         assert!(unusable.load(Ordering::Acquire));
+    }
+    #[test]
+    fn terminal_damage_sends_one_wake_until_rendering_begins() {
+        let (mut queue, events) = EventQueue::new();
+        let session = SessionId::new(7);
+        let dirty = DirtySignal::new(session, events);
+
+        dirty.mark();
+        assert!(queue.try_recv().unwrap().is_none());
+
+        dirty.begin_render();
+        dirty.mark();
+        dirty.mark();
+
+        assert!(matches!(
+            queue.try_recv().unwrap(),
+            Some(AppEvent::PtyDirty(id)) if id == session
+        ));
+        assert!(queue.try_recv().unwrap().is_none());
+
+        dirty.begin_render();
+        dirty.mark();
+        assert!(matches!(
+            queue.try_recv().unwrap(),
+            Some(AppEvent::PtyDirty(id)) if id == session
+        ));
     }
 
     #[test]

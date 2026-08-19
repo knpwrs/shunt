@@ -6,6 +6,7 @@ mod icons;
 mod input;
 mod nerd_font;
 mod process;
+mod runtime;
 mod session;
 mod ui;
 
@@ -15,23 +16,93 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
 use app::App;
+#[cfg(windows)]
+use ratatui::crossterm::event::{DisableMouseCapture, EnableMouseCapture};
+#[cfg(unix)]
+use ratatui::crossterm::style::Print;
 use ratatui::{
     DefaultTerminal,
     crossterm::{
-        event::{
-            self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste,
-            EnableMouseCapture, Event,
-        },
+        event::{self, DisableBracketedPaste, EnableBracketedPaste, Event},
         execute,
+        terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate},
     },
     layout::Rect,
 };
+use runtime::{AppEvent, EventQueue, EventSender, FRAME_INTERVAL, PresentationScheduler};
 
-const FRAME_INTERVAL: Duration = Duration::from_millis(33);
+const MAINTENANCE_INTERVAL: Duration = Duration::from_millis(250);
+const EVENT_READER_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+#[cfg(unix)]
+const ENABLE_MOUSE_CAPTURE: &str = "\x1b[?1006h\x1b[?1000h\x1b[?1002h";
+#[cfg(unix)]
+const DISABLE_MOUSE_CAPTURE: &str = "\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1006l";
+
+struct EventReader {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl EventReader {
+    fn spawn(events: EventSender) -> io::Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let reader_stop = Arc::clone(&stop);
+        let thread = thread::Builder::new()
+            .name("shunt-event-reader".into())
+            .spawn(move || {
+                while !reader_stop.load(Ordering::Relaxed) {
+                    match event::poll(EVENT_READER_POLL_INTERVAL) {
+                        Ok(true) => {
+                            let result = event::read();
+                            let failed = result.is_err();
+                            if !events.terminal(result) || failed {
+                                return;
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            events.terminal(Err(error));
+                            return;
+                        }
+                    }
+                }
+            })?;
+        Ok(Self {
+            stop,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for EventReader {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+struct SyncOutputGuard;
+
+impl SyncOutputGuard {
+    fn begin() -> io::Result<Self> {
+        execute!(io::stdout(), BeginSynchronizedUpdate)?;
+        Ok(Self)
+    }
+}
+
+impl Drop for SyncOutputGuard {
+    fn drop(&mut self) {
+        let _ = execute!(io::stdout(), EndSynchronizedUpdate);
+    }
+}
 
 fn main() -> io::Result<()> {
     install_panic_hook();
@@ -43,14 +114,14 @@ fn main() -> io::Result<()> {
             return Err(error);
         }
     };
-    if let Err(error) = execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste) {
-        let _ = execute!(io::stdout(), DisableBracketedPaste, DisableMouseCapture);
+    if let Err(error) = enable_terminal_features() {
+        let _ = disable_terminal_features();
         ratatui::restore();
         return Err(error);
     }
 
     let run_result = run(&mut terminal, &shutdown);
-    let chrome_result = execute!(io::stdout(), DisableBracketedPaste, DisableMouseCapture);
+    let chrome_result = disable_terminal_features();
     let restore_result = ratatui::try_restore();
 
     run_result?;
@@ -60,57 +131,151 @@ fn main() -> io::Result<()> {
 
 fn run(terminal: &mut DefaultTerminal, shutdown: &AtomicBool) -> io::Result<()> {
     let initial = terminal.size()?;
-    let mut viewport = ui::viewport_size(Rect::new(0, 0, initial.width, initial.height));
-    let mut app = App::new(viewport)?;
+    let mut screen = Rect::new(0, 0, initial.width, initial.height);
+    let initial_viewport = ui::viewport_size(screen);
+    let (mut events, event_sender) = EventQueue::new();
+    let event_reader = EventReader::spawn(event_sender.clone())?;
+    let mut app = App::new(initial_viewport, event_sender)?;
+    let mut hit_targets = Vec::new();
+    let mut scheduler = PresentationScheduler::new(FRAME_INTERVAL);
+    let mut next_maintenance = Instant::now();
 
     while !app.should_quit() && !shutdown.load(Ordering::Relaxed) {
-        app.remove_exited_sessions();
+        while let Some(event) = events.try_recv()? {
+            handle_event(event, &mut app, &mut scheduler, &hit_targets, &mut screen)?;
+            if app.should_quit() {
+                break;
+            }
+        }
+
+        let now = Instant::now();
+        if now >= next_maintenance {
+            if refresh_app_state(&mut app) {
+                scheduler.request();
+            }
+            next_maintenance = now + MAINTENANCE_INTERVAL;
+        }
         if app.should_quit() {
             break;
         }
-        app.refresh_process_icons();
-        let mut hit_targets = Vec::new();
-        terminal.draw(|frame| {
-            hit_targets = ui::render(frame, &app);
-        })?;
 
-        if !event::poll(FRAME_INTERVAL)? {
+        if scheduler.should_present(now) {
+            let sizes = ui::pane_sizes(screen, &app);
+            app.resize(sizes.main, sizes.drawer);
+            app.begin_visible_render();
+            let sync = SyncOutputGuard::begin()?;
+            terminal.draw(|frame| {
+                hit_targets = ui::render(frame, &app);
+            })?;
+            drop(sync);
+            scheduler.presented(Instant::now());
             continue;
         }
 
-        match event::read()? {
-            Event::Key(key) => {
-                if let Some(session) = app.active_session_mut() {
-                    let application_cursor = session.application_cursor();
-                    if let Some(bytes) = input::encode_key(key, application_cursor) {
-                        let _ = session.write(bytes);
-                    }
-                }
-            }
-            Event::Paste(text) => {
-                if let Some(session) = app.active_session_mut() {
-                    let bytes = input::encode_paste(&text, session.bracketed_paste());
-                    let _ = session.write(bytes);
-                }
-            }
-            Event::Mouse(mouse) => {
-                app.handle_mouse(mouse, &hit_targets, viewport)?;
-            }
-            Event::Resize(columns, rows) => {
-                viewport = ui::viewport_size(Rect::new(0, 0, columns, rows));
-                app.resize(viewport);
-            }
-            Event::FocusGained | Event::FocusLost => {}
+        let wake_at = scheduler
+            .deadline(now)
+            .map_or(next_maintenance, |deadline| deadline.min(next_maintenance));
+        let timeout = wake_at.saturating_duration_since(Instant::now());
+        if let Some(event) = events.recv_timeout(timeout)? {
+            handle_event(event, &mut app, &mut scheduler, &hit_targets, &mut screen)?;
         }
     }
 
+    drop(event_reader);
     Ok(())
+}
+
+fn handle_event(
+    event: AppEvent,
+    app: &mut App,
+    scheduler: &mut PresentationScheduler,
+    hit_targets: &[ui::HitTarget],
+    screen: &mut Rect,
+) -> io::Result<()> {
+    match event {
+        AppEvent::Terminal(result) => match result? {
+            Event::Key(key) => {
+                let session = app.focused_session_mut();
+                let application_cursor = session.application_cursor();
+                if let Some(bytes) = input::encode_key(key, application_cursor) {
+                    let _ = session.write(bytes);
+                }
+            }
+            Event::Paste(text) => {
+                let session = app.focused_session_mut();
+                let bytes = input::encode_paste(&text, session.bracketed_paste());
+                let _ = session.write(bytes);
+            }
+            Event::Mouse(mouse) => {
+                let sizes = ui::pane_sizes(*screen, app);
+                app.handle_mouse(mouse, hit_targets, sizes.main, sizes.drawer, screen.width)?;
+                scheduler.request();
+            }
+            Event::Resize(columns, rows) => {
+                *screen = Rect::new(0, 0, columns, rows);
+                scheduler.request();
+            }
+            Event::FocusGained => scheduler.request(),
+            Event::FocusLost => {}
+        },
+        AppEvent::PtyDirty(session) => {
+            if app.is_visible_session(session) {
+                scheduler.request();
+            }
+        }
+        AppEvent::ProcessChanged => {
+            if refresh_app_state(app) {
+                scheduler.request();
+            }
+        }
+    }
+    Ok(())
+}
+
+fn refresh_app_state(app: &mut App) -> bool {
+    let mut changed = app.remove_exited_sessions();
+    if !app.should_quit() {
+        changed |= app.refresh_process_icons();
+    }
+    changed
+}
+
+#[cfg(unix)]
+fn enable_mouse_capture() -> io::Result<()> {
+    execute!(io::stdout(), Print(ENABLE_MOUSE_CAPTURE))
+}
+
+#[cfg(windows)]
+fn enable_mouse_capture() -> io::Result<()> {
+    execute!(io::stdout(), EnableMouseCapture)
+}
+
+#[cfg(unix)]
+fn disable_mouse_capture() -> io::Result<()> {
+    execute!(io::stdout(), Print(DISABLE_MOUSE_CAPTURE))
+}
+
+#[cfg(windows)]
+fn disable_mouse_capture() -> io::Result<()> {
+    execute!(io::stdout(), DisableMouseCapture)
+}
+
+fn enable_terminal_features() -> io::Result<()> {
+    enable_mouse_capture()?;
+    execute!(io::stdout(), EnableBracketedPaste)
+}
+
+fn disable_terminal_features() -> io::Result<()> {
+    let paste_result = execute!(io::stdout(), DisableBracketedPaste);
+    let mouse_result = disable_mouse_capture();
+    paste_result.and(mouse_result)
 }
 
 fn install_panic_hook() {
     let original_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic_info| {
-        let _ = execute!(io::stdout(), DisableBracketedPaste, DisableMouseCapture);
+        let _ = execute!(io::stdout(), EndSynchronizedUpdate);
+        let _ = disable_terminal_features();
         ratatui::restore();
         original_hook(panic_info);
     }));
@@ -131,4 +296,19 @@ fn termination_flag() -> io::Result<Arc<AtomicBool>> {
 #[cfg(not(unix))]
 fn termination_flag() -> io::Result<Arc<AtomicBool>> {
     Ok(Arc::new(AtomicBool::new(false)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn mouse_capture_requests_drag_motion_without_idle_motion() {
+        assert_eq!(ENABLE_MOUSE_CAPTURE, "\x1b[?1006h\x1b[?1000h\x1b[?1002h");
+        assert_eq!(
+            DISABLE_MOUSE_CAPTURE,
+            "\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1006l"
+        );
+    }
 }
