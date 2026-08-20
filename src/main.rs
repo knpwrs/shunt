@@ -29,6 +29,7 @@ use ratatui::crossterm::style::Print;
 use ratatui::{
     DefaultTerminal,
     crossterm::{
+        cursor::SetCursorStyle,
         event::{
             self, DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste,
             EnableFocusChange, Event, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
@@ -146,6 +147,7 @@ fn run(terminal: &mut DefaultTerminal, shutdown: &AtomicBool) -> io::Result<()> 
     let mut scheduler = PresentationScheduler::new(FRAME_INTERVAL);
     let mut next_maintenance = Instant::now();
     let mut next_attention_frame = None;
+    let mut applied_cursor_style = None;
 
     while !app.should_quit() && !shutdown.load(Ordering::Relaxed) {
         while let Some(event) = events.try_recv()? {
@@ -177,10 +179,15 @@ fn run(terminal: &mut DefaultTerminal, shutdown: &AtomicBool) -> io::Result<()> 
             let sizes = ui::pane_sizes(screen, &app);
             app.resize(sizes.main, sizes.drawer);
             app.begin_visible_render();
+            let cursor_style = app.focused_session().cursor_style();
             let sync = SyncOutputGuard::begin()?;
             terminal.draw(|frame| {
                 hit_targets = ui::render(frame, &app, now);
             })?;
+            if applied_cursor_style != Some(cursor_style) {
+                execute!(io::stdout(), cursor_style)?;
+                applied_cursor_style = Some(cursor_style);
+            }
             drop(sync);
             let presented = Instant::now();
             scheduler.presented(presented);
@@ -341,10 +348,12 @@ fn disable_terminal_features() -> io::Result<()> {
     let keyboard_result = execute!(io::stdout(), PopKeyboardEnhancementFlags);
     let focus_result = execute!(io::stdout(), DisableFocusChange);
     let paste_result = execute!(io::stdout(), DisableBracketedPaste);
+    let cursor_result = execute!(io::stdout(), SetCursorStyle::DefaultUserShape);
     let mouse_result = disable_mouse_capture();
     keyboard_result
         .and(focus_result)
         .and(paste_result)
+        .and(cursor_result)
         .and(mouse_result)
 }
 

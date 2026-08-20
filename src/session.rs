@@ -20,6 +20,7 @@ use crate::{
 };
 use parking_lot::RwLock;
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use ratatui::crossterm::cursor::SetCursorStyle;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct SessionId(u64);
@@ -122,6 +123,7 @@ impl PendingWrite {
 pub(crate) struct TerminalCallbacks {
     sender: SyncSender<Vec<u8>>,
     unusable: Arc<AtomicBool>,
+    cursor_style: Arc<AtomicU8>,
 }
 
 impl vt100::Callbacks for TerminalCallbacks {
@@ -133,6 +135,12 @@ impl vt100::Callbacks for TerminalCallbacks {
         params: &[&[u16]],
         action: char,
     ) {
+        if intermediate1 == Some(b' ') && intermediate2.is_none() && action == 'q' {
+            if let Some(style) = decscusr_code(params) {
+                self.cursor_style.store(style, Ordering::Release);
+            }
+            return;
+        }
         if intermediate1.is_some() || intermediate2.is_some() {
             return;
         }
@@ -165,6 +173,26 @@ impl TerminalCallbacks {
     }
 }
 
+fn decscusr_code(params: &[&[u16]]) -> Option<u8> {
+    match params {
+        [] | [[]] | [[0]] => Some(0),
+        [[value @ 1..=6]] => Some(*value as u8),
+        _ => None,
+    }
+}
+
+fn cursor_style(code: u8) -> SetCursorStyle {
+    match code {
+        1 => SetCursorStyle::BlinkingBlock,
+        2 => SetCursorStyle::SteadyBlock,
+        3 => SetCursorStyle::BlinkingUnderScore,
+        4 => SetCursorStyle::SteadyUnderScore,
+        5 => SetCursorStyle::BlinkingBar,
+        6 => SetCursorStyle::SteadyBar,
+        _ => SetCursorStyle::DefaultUserShape,
+    }
+}
+
 pub(crate) struct Session {
     id: SessionId,
     pub(crate) parser: Arc<RwLock<vt100::Parser<TerminalCallbacks>>>,
@@ -182,6 +210,7 @@ pub(crate) struct Session {
     unusable: Arc<AtomicBool>,
     dirty: Arc<DirtySignal>,
     attention: Arc<AttentionSignal>,
+    cursor_style: Arc<AtomicU8>,
     attention_since: Cell<Option<Instant>>,
     size: Cell<ViewportSize>,
 }
@@ -219,6 +248,7 @@ impl Session {
         let unusable = Arc::new(AtomicBool::new(false));
         let dirty = Arc::new(DirtySignal::new(id, events.clone()));
         let attention = Arc::new(AttentionSignal::new(id, events.clone()));
+        let cursor_style = Arc::new(AtomicU8::new(0));
         let (input_sender, input_receiver) = mpsc::sync_channel::<Vec<u8>>(WRITE_QUEUE_CAPACITY);
         let (reply_sender, reply_receiver) = mpsc::sync_channel::<Vec<u8>>(WRITE_QUEUE_CAPACITY);
         let parser = Arc::new(RwLock::new(vt100::Parser::new_with_callbacks(
@@ -228,6 +258,7 @@ impl Session {
             TerminalCallbacks {
                 sender: reply_sender.clone(),
                 unusable: Arc::clone(&unusable),
+                cursor_style: Arc::clone(&cursor_style),
             },
         )));
 
@@ -323,6 +354,7 @@ impl Session {
             unusable,
             dirty,
             attention,
+            cursor_style,
             attention_since: Cell::new(None),
             size: Cell::new(size),
         })
@@ -407,6 +439,10 @@ impl Session {
 
     pub(crate) fn application_cursor(&self) -> bool {
         self.parser.read().screen().application_cursor()
+    }
+
+    pub(crate) fn cursor_style(&self) -> SetCursorStyle {
+        cursor_style(self.cursor_style.load(Ordering::Acquire))
     }
 
     pub(crate) fn bracketed_paste(&self) -> bool {
@@ -611,6 +647,7 @@ mod tests {
             TerminalCallbacks {
                 sender,
                 unusable: Arc::clone(&unusable),
+                cursor_style: Arc::new(AtomicU8::new(0)),
             },
         );
 
@@ -633,12 +670,45 @@ mod tests {
             TerminalCallbacks {
                 sender,
                 unusable: Arc::clone(&unusable),
+                cursor_style: Arc::new(AtomicU8::new(0)),
             },
         );
 
         parser.process(b"\x1b[5n\x1b[5n");
 
         assert!(unusable.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn terminal_cursor_style_tracks_decscusr() {
+        let (sender, _receiver) = mpsc::sync_channel(1);
+        let cursor_style = Arc::new(AtomicU8::new(0));
+        let mut parser = vt100::Parser::new_with_callbacks(
+            24,
+            80,
+            0,
+            TerminalCallbacks {
+                sender,
+                unusable: Arc::new(AtomicBool::new(false)),
+                cursor_style: Arc::clone(&cursor_style),
+            },
+        );
+
+        for (sequence, expected) in [
+            (b"\x1b[1 q".as_slice(), 1),
+            (b"\x1b[2 q".as_slice(), 2),
+            (b"\x1b[3 q".as_slice(), 3),
+            (b"\x1b[4 q".as_slice(), 4),
+            (b"\x1b[5 q".as_slice(), 5),
+            (b"\x1b[6 q".as_slice(), 6),
+            (b"\x1b[ q".as_slice(), 0),
+        ] {
+            parser.process(sequence);
+            assert_eq!(cursor_style.load(Ordering::Acquire), expected);
+        }
+
+        parser.process(b"\x1b[7 q");
+        assert_eq!(cursor_style.load(Ordering::Acquire), 0);
     }
     #[test]
     fn terminal_damage_sends_one_wake_until_rendering_begins() {

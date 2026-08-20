@@ -346,12 +346,14 @@ impl App {
         &mut self.tabs[self.active_tab]
     }
 
+    pub(crate) fn focused_session(&self) -> &Session {
+        let tab = self.active_tab();
+        &tab.sessions[tab.focused_session_index()]
+    }
+
     pub(crate) fn focused_session_mut(&mut self) -> &mut Session {
         let tab = &mut self.tabs[self.active_tab];
-        let index = match (tab.focus, tab.drawer_open, tab.drawer_session) {
-            (PaneFocus::Drawer, true, Some(index)) => index,
-            _ => tab.main_session,
-        };
+        let index = tab.focused_session_index();
         &mut tab.sessions[index]
     }
 

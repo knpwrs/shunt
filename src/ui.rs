@@ -7,7 +7,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
-use tui_term::widget::PseudoTerminal;
+use tui_term::widget::{Cursor, PseudoTerminal, Screen as TerminalScreen};
 
 use crate::{
     app::{App, RAIL_SHORTCUT_HINTS, RAIL_WIDTH},
@@ -123,8 +123,14 @@ pub(crate) fn render(frame: &mut Frame<'_>, app: &App, now: Instant) -> Vec<HitT
     frame.render_widget(Block::new().style(Style::new().bg(CANVAS)), main);
     if main.width > 0 && main.height > 0 {
         let tab = app.active_tab();
-        let parser = tab.sessions[tab.main_session].parser.read();
-        frame.render_widget(PseudoTerminal::new(parser.screen()), main);
+        let index = tab.main_session;
+        let parser = tab.sessions[index].parser.read();
+        render_terminal(
+            frame,
+            parser.screen(),
+            main,
+            app.terminal_focused() && tab.focused_session_index() == index,
+        );
     }
 
     let mut targets = vec![HitTarget::MainPane { area: main }];
@@ -134,8 +140,14 @@ pub(crate) fn render(frame: &mut Frame<'_>, app: &App, now: Instant) -> Vec<HitT
             && drawer.height > 0
             && let Some(index) = app.active_tab().drawer_session
         {
-            let parser = app.active_tab().sessions[index].parser.read();
-            frame.render_widget(PseudoTerminal::new(parser.screen()), drawer);
+            let tab = app.active_tab();
+            let parser = tab.sessions[index].parser.read();
+            render_terminal(
+                frame,
+                parser.screen(),
+                drawer,
+                app.terminal_focused() && tab.focused_session_index() == index,
+            );
         }
         targets.push(HitTarget::DrawerPane { area: drawer });
     }
@@ -146,6 +158,20 @@ pub(crate) fn render(frame: &mut Frame<'_>, app: &App, now: Instant) -> Vec<HitT
     }
     targets.extend(render_rail(frame, app, rail, now));
     targets
+}
+
+fn render_terminal(frame: &mut Frame<'_>, screen: &vt100::Screen, area: Rect, focused: bool) {
+    frame.render_widget(
+        PseudoTerminal::new(screen).cursor(Cursor::default().visibility(false)),
+        area,
+    );
+    if !focused || TerminalScreen::hide_cursor(screen) {
+        return;
+    }
+    let (row, column) = TerminalScreen::cursor_position(screen);
+    if row < area.height && column < area.width {
+        frame.set_cursor_position((area.x + column, area.y + row));
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -607,9 +633,65 @@ mod tests {
         assert!(targets.contains(&HitTarget::SessionRail {
             area: Rect::new(55, 0, 5, 30)
         }));
+
         assert!(targets.contains(&HitTarget::DrawerPane {
             area: Rect::new(60, 0, 40, 29)
         }));
+    }
+    #[test]
+    fn focused_shell_controls_terminal_cursor_visibility() {
+        let app = App::new(ViewportSize::new(29, 95), EventSender::disconnected())
+            .expect("spawn shell for cursor visibility test");
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        app.active_tab().sessions[0]
+            .parser
+            .write()
+            .process(b"\x1b[2J\x1b[5;6H\x1b[?25l");
+        terminal
+            .draw(|frame| {
+                let _ = render(frame, &app, Instant::now());
+            })
+            .unwrap();
+        assert!(!terminal.backend().cursor_visible());
+
+        app.active_tab().sessions[0]
+            .parser
+            .write()
+            .process(b"\x1b[?25h");
+        terminal
+            .draw(|frame| {
+                let _ = render(frame, &app, Instant::now());
+            })
+            .unwrap();
+        assert!(terminal.backend().cursor_visible());
+        assert_eq!(terminal.backend().cursor_position(), (5, 4).into());
+    }
+
+    #[test]
+    fn only_the_focused_pane_owns_the_terminal_cursor() {
+        let mut app = App::new(ViewportSize::new(29, 95), EventSender::disconnected())
+            .expect("spawn main shell for cursor test");
+        open_drawer(&mut app);
+        for session in &app.active_tab().sessions {
+            session.parser.write().process(b"\x1b[2J\x1b[5;6H");
+        }
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        let rendered = terminal
+            .draw(|frame| {
+                let _ = render(frame, &app, Instant::now());
+            })
+            .unwrap();
+        let main_cell = rendered.buffer[(5, 4)].symbol().to_owned();
+        let drawer_cell = rendered.buffer[(65, 4)].symbol().to_owned();
+
+        assert_eq!(main_cell, " ");
+        assert_eq!(drawer_cell, " ");
+        assert!(terminal.backend().cursor_visible());
+        assert_eq!(terminal.backend().cursor_position(), (65, 4).into());
     }
 
     #[test]
