@@ -27,7 +27,9 @@ use ratatui::crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 #[cfg(unix)]
 use ratatui::crossterm::style::Print;
 use ratatui::{
-    DefaultTerminal,
+    DefaultTerminal, Terminal,
+    backend::Backend,
+    buffer::Cell,
     crossterm::{
         cursor::SetCursorStyle,
         event::{
@@ -38,7 +40,7 @@ use ratatui::{
         execute,
         terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate},
     },
-    layout::Rect,
+    layout::{Position, Rect},
 };
 use runtime::{AppEvent, EventQueue, EventSender, FRAME_INTERVAL, PresentationScheduler};
 
@@ -111,6 +113,19 @@ impl Drop for SyncOutputGuard {
     }
 }
 
+// A cursor move does not dirty an otherwise unchanged target cell. Re-emit that cell so the
+// outer terminal cannot retain the glyph cached under the cursor from the previously focused pane.
+fn repaint_cursor_cell<B: Backend>(
+    terminal: &mut Terminal<B>,
+    position: Position,
+    cell: &Cell,
+) -> Result<(), B::Error> {
+    let backend = terminal.backend_mut();
+    backend.draw(std::iter::once((position.x, position.y, cell)))?;
+    backend.set_cursor_position(position)?;
+    backend.flush()
+}
+
 fn main() -> io::Result<()> {
     install_panic_hook();
     let shutdown = termination_flag()?;
@@ -148,6 +163,7 @@ fn run(terminal: &mut DefaultTerminal, shutdown: &AtomicBool) -> io::Result<()> 
     let mut next_maintenance = Instant::now();
     let mut next_attention_frame = None;
     let mut applied_cursor_style = None;
+    let mut presented_cursor = None;
 
     while !app.should_quit() && !shutdown.load(Ordering::Relaxed) {
         while let Some(event) = events.try_recv()? {
@@ -181,13 +197,24 @@ fn run(terminal: &mut DefaultTerminal, shutdown: &AtomicBool) -> io::Result<()> 
             app.begin_visible_render();
             let cursor_style = app.focused_session().cursor_style();
             let sync = SyncOutputGuard::begin()?;
-            terminal.draw(|frame| {
-                hit_targets = ui::render(frame, &app, now);
+            let mut cursor_position = None;
+            let completed = terminal.draw(|frame| {
+                let rendered = ui::render(frame, &app, now);
+                hit_targets = rendered.hit_targets;
+                cursor_position = rendered.cursor_position;
             })?;
+            let cursor = cursor_position.map(|position| (app.focused_session().id(), position));
+            if cursor != presented_cursor
+                && let Some((_, position)) = cursor
+            {
+                let cell = completed.buffer[(position.x, position.y)].clone();
+                repaint_cursor_cell(terminal, position, &cell)?;
+            }
             if applied_cursor_style != Some(cursor_style) {
                 execute!(io::stdout(), cursor_style)?;
                 applied_cursor_style = Some(cursor_style);
             }
+            presented_cursor = cursor;
             drop(sync);
             let presented = Instant::now();
             scheduler.presented(presented);
@@ -388,6 +415,28 @@ fn termination_flag() -> io::Result<Arc<AtomicBool>> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn cursor_repaint_restores_target_cell_after_backend_diverges() {
+        use ratatui::backend::TestBackend;
+
+        let backend = TestBackend::new(4, 2);
+        let mut terminal = Terminal::new(backend).expect("create terminal");
+        let position = Position::new(1, 0);
+        let mut stale = Cell::default();
+        stale.set_symbol("🦀");
+        terminal
+            .backend_mut()
+            .draw(std::iter::once((position.x, position.y, &stale)))
+            .expect("inject stale cursor cell");
+        terminal.backend_mut().flush().expect("flush stale cell");
+        assert_eq!(terminal.backend().buffer()[(1, 0)].symbol(), "🦀");
+
+        repaint_cursor_cell(&mut terminal, position, &Cell::EMPTY)
+            .expect("repaint focused cursor cell");
+
+        assert_eq!(terminal.backend().buffer()[(1, 0)].symbol(), " ");
+        assert_eq!(terminal.backend().cursor_position(), position);
+    }
     #[cfg(unix)]
     #[test]
     fn mouse_capture_requests_drag_motion_without_idle_motion() {

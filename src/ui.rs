@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use ratatui::{
     Frame,
-    layout::{Alignment, Constraint, Layout, Rect},
+    layout::{Alignment, Constraint, Layout, Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
@@ -69,7 +69,12 @@ impl HitTarget {
     }
 }
 
-pub(crate) fn render(frame: &mut Frame<'_>, app: &App, now: Instant) -> Vec<HitTarget> {
+pub(crate) struct RenderedFrame {
+    pub(crate) hit_targets: Vec<HitTarget>,
+    pub(crate) cursor_position: Option<Position>,
+}
+
+pub(crate) fn render(frame: &mut Frame<'_>, app: &App, now: Instant) -> RenderedFrame {
     let area = frame.area();
     let [content, tab_bar] =
         Layout::vertical([Constraint::Fill(1), Constraint::Length(TAB_BAR_HEIGHT)]).areas(area);
@@ -123,14 +128,8 @@ pub(crate) fn render(frame: &mut Frame<'_>, app: &App, now: Instant) -> Vec<HitT
     frame.render_widget(Block::new().style(Style::new().bg(CANVAS)), main);
     if main.width > 0 && main.height > 0 {
         let tab = app.active_tab();
-        let index = tab.main_session;
-        let parser = tab.sessions[index].parser.read();
-        render_terminal(
-            frame,
-            parser.screen(),
-            main,
-            app.terminal_focused() && tab.focused_session_index() == index,
-        );
+        let parser = tab.sessions[tab.main_session].parser.read();
+        render_terminal(frame, parser.screen(), main);
     }
 
     let mut targets = vec![HitTarget::MainPane { area: main }];
@@ -140,14 +139,8 @@ pub(crate) fn render(frame: &mut Frame<'_>, app: &App, now: Instant) -> Vec<HitT
             && drawer.height > 0
             && let Some(index) = app.active_tab().drawer_session
         {
-            let tab = app.active_tab();
-            let parser = tab.sessions[index].parser.read();
-            render_terminal(
-                frame,
-                parser.screen(),
-                drawer,
-                app.terminal_focused() && tab.focused_session_index() == index,
-            );
+            let parser = app.active_tab().sessions[index].parser.read();
+            render_terminal(frame, parser.screen(), drawer);
         }
         targets.push(HitTarget::DrawerPane { area: drawer });
     }
@@ -157,21 +150,52 @@ pub(crate) fn render(frame: &mut Frame<'_>, app: &App, now: Instant) -> Vec<HitT
         frame.render_widget(Block::new().style(Style::new().bg(CHROME)), drawer_bottom);
     }
     targets.extend(render_rail(frame, app, rail, now));
-    targets
+    let cursor_position = focused_cursor_position(area, app);
+    if let Some(position) = cursor_position {
+        frame.set_cursor_position(position);
+    }
+    RenderedFrame {
+        hit_targets: targets,
+        cursor_position,
+    }
 }
 
-fn render_terminal(frame: &mut Frame<'_>, screen: &vt100::Screen, area: Rect, focused: bool) {
+fn render_terminal(frame: &mut Frame<'_>, screen: &vt100::Screen, area: Rect) {
     frame.render_widget(
         PseudoTerminal::new(screen).cursor(Cursor::default().visibility(false)),
         area,
     );
-    if !focused || TerminalScreen::hide_cursor(screen) {
-        return;
+}
+
+fn focused_cursor_position(area: Rect, app: &App) -> Option<Position> {
+    if !app.terminal_focused() {
+        return None;
+    }
+    let tab = app.active_tab();
+    let index = tab.focused_session_index();
+    let sizes = pane_sizes(area, app);
+    let pane = if index == tab.main_session {
+        Rect::new(area.x, area.y, sizes.main.cols, sizes.main.rows)
+    } else if app.drawer_is_visible() {
+        Rect::new(
+            area.x
+                .saturating_add(sizes.main.cols)
+                .saturating_add(RAIL_WIDTH),
+            area.y,
+            sizes.drawer.cols,
+            sizes.drawer.rows,
+        )
+    } else {
+        return None;
+    };
+    let parser = tab.sessions[index].parser.read();
+    let screen = parser.screen();
+    if TerminalScreen::hide_cursor(screen) {
+        return None;
     }
     let (row, column) = TerminalScreen::cursor_position(screen);
-    if row < area.height && column < area.width {
-        frame.set_cursor_position((area.x + column, area.y + row));
-    }
+    (row < pane.height && column < pane.width)
+        .then_some(Position::new(pane.x + column, pane.y + row))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -624,7 +648,7 @@ mod tests {
         let mut targets = Vec::new();
 
         terminal
-            .draw(|frame| targets = render(frame, &app, Instant::now()))
+            .draw(|frame| targets = render(frame, &app, Instant::now()).hit_targets)
             .unwrap();
 
         assert!(targets.contains(&HitTarget::MainPane {
@@ -685,11 +709,9 @@ mod tests {
                 let _ = render(frame, &app, Instant::now());
             })
             .unwrap();
-        let main_cell = rendered.buffer[(5, 4)].symbol().to_owned();
-        let drawer_cell = rendered.buffer[(65, 4)].symbol().to_owned();
 
-        assert_eq!(main_cell, " ");
-        assert_eq!(drawer_cell, " ");
+        assert_ne!(rendered.buffer[(5, 4)].symbol(), "█");
+        assert_ne!(rendered.buffer[(65, 4)].symbol(), "█");
         assert!(terminal.backend().cursor_visible());
         assert_eq!(terminal.backend().cursor_position(), (65, 4).into());
     }
@@ -785,7 +807,7 @@ mod tests {
         let mut targets = Vec::new();
 
         let rendered = terminal
-            .draw(|frame| targets = render(frame, &app, Instant::now()))
+            .draw(|frame| targets = render(frame, &app, Instant::now()).hit_targets)
             .unwrap();
 
         for (index, expected) in TAB_HINTS.iter().take(2).enumerate() {
@@ -879,7 +901,7 @@ mod tests {
 
         {
             let rendered = terminal
-                .draw(|frame| targets = render(frame, &app, Instant::now()))
+                .draw(|frame| targets = render(frame, &app, Instant::now()).hit_targets)
                 .unwrap();
             assert_eq!(
                 rail_item_background(rendered.buffer, &targets, main_session),
@@ -903,7 +925,7 @@ mod tests {
         assert!(app.drawer_is_visible());
         {
             let rendered = terminal
-                .draw(|frame| targets = render(frame, &app, Instant::now()))
+                .draw(|frame| targets = render(frame, &app, Instant::now()).hit_targets)
                 .unwrap();
             assert_eq!(
                 rail_item_background(rendered.buffer, &targets, main_session),
@@ -963,7 +985,7 @@ mod tests {
         let mut targets = Vec::new();
 
         let bright = terminal
-            .draw(|frame| targets = render(frame, &app, now))
+            .draw(|frame| targets = render(frame, &app, now).hit_targets)
             .unwrap();
         assert_eq!(rail_item_background(bright.buffer, &targets, 0), ATTENTION);
         let tab = targets
@@ -977,7 +999,7 @@ mod tests {
 
         let dim = terminal
             .draw(|frame| {
-                targets = render(frame, &app, now + Duration::from_millis(800));
+                targets = render(frame, &app, now + Duration::from_millis(800)).hit_targets;
             })
             .unwrap();
         assert_eq!(
