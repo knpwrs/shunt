@@ -744,7 +744,9 @@ mod tests {
         }
 
         assert!(!RAIL_SHORTCUT_HINTS.contains(&"n"));
+        assert!(!RAIL_SHORTCUT_HINTS.contains(&"t"));
         assert_eq!(RAIL_SHORTCUT_HINTS[13], "o");
+        assert_eq!(RAIL_SHORTCUT_HINTS[18], "u");
 
         let new_tab = targets
             .iter()

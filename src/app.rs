@@ -17,9 +17,9 @@ use crate::{
 };
 
 pub(crate) const RAIL_WIDTH: u16 = 5;
-pub(crate) const RAIL_SHORTCUT_HINTS: [&str; 25] = [
-    "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "o", "p", "q", "r", "s", "t",
-    "u", "v", "w", "x", "y", "z",
+pub(crate) const RAIL_SHORTCUT_HINTS: [&str; 24] = [
+    "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "o", "p", "q", "r", "s", "u",
+    "v", "w", "x", "y", "z",
 ];
 const DEFAULT_DRAWER_WIDTH: u16 = 40;
 const MIN_PANE_WIDTH: u16 = 20;
@@ -409,6 +409,18 @@ impl App {
                 ShortcutAction::NewTab
             } else {
                 ShortcutAction::NewSession
+            };
+        }
+        if character == 't' {
+            if key.kind != KeyEventKind::Press {
+                return ShortcutAction::Consumed;
+            }
+            let was_visible = self.drawer_is_visible();
+            self.toggle_drawer();
+            return if self.drawer_is_visible() != was_visible {
+                ShortcutAction::Redraw
+            } else {
+                ShortcutAction::Consumed
             };
         }
         let target = match character {
@@ -965,10 +977,45 @@ mod tests {
     }
 
     #[test]
-    fn rail_shortcut_positions_skip_reserved_n() {
+    fn rail_shortcut_positions_skip_reserved_n_and_t() {
         assert_eq!(rail_shortcut_index('m'), Some(12));
         assert_eq!(rail_shortcut_index('n'), None);
         assert_eq!(rail_shortcut_index('o'), Some(13));
+        assert_eq!(rail_shortcut_index('s'), Some(17));
+        assert_eq!(rail_shortcut_index('t'), None);
+        assert_eq!(rail_shortcut_index('u'), Some(18));
+    }
+
+    #[test]
+    fn option_t_toggles_the_active_tabs_drawer() {
+        let mut app = app_with_three_shells();
+        let now = Instant::now();
+        assert!(!app.drawer_is_visible());
+
+        assert_eq!(
+            app.handle_shortcut_key(option_character('t'), now),
+            ShortcutAction::Redraw
+        );
+        assert!(app.drawer_is_visible());
+        assert_eq!(app.active_tab().focus, PaneFocus::Drawer);
+
+        assert_eq!(
+            app.handle_shortcut_key(option_character('T'), now),
+            ShortcutAction::Redraw
+        );
+        assert!(!app.drawer_is_visible());
+        assert_eq!(app.active_tab().focus, PaneFocus::Main);
+    }
+
+    #[test]
+    fn option_t_is_consumed_when_no_drawer_shell_exists() {
+        let mut app =
+            App::new(MAIN_SIZE, EventSender::disconnected()).expect("spawn initial shell");
+        assert_eq!(
+            app.handle_shortcut_key(option_character('t'), Instant::now()),
+            ShortcutAction::Consumed
+        );
+        assert!(!app.drawer_is_visible());
     }
 
     #[test]
