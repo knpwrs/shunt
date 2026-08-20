@@ -15,6 +15,8 @@ use crate::{
 const TAB_BAR_HEIGHT: u16 = 1;
 const RAIL_ITEM_HEIGHT: u16 = 3;
 const ACTION_WIDTH: u16 = 3;
+const ROLE_BORDER_GLYPH: &str = "┃";
+const IDLE_BORDER_GLYPH: &str = "│";
 const TAB_HINTS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
 const RAIL_HINTS: [&str; 26] = [
     "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s",
@@ -25,11 +27,18 @@ const CANVAS: Color = Color::Rgb(10, 12, 16);
 const CHROME: Color = Color::Rgb(20, 24, 31);
 const RAIL: Color = Color::Rgb(29, 35, 45);
 const ACTIVE: Color = Color::Rgb(119, 158, 201);
-const ACTIVE_SURFACE: Color = Color::Rgb(39, 50, 64);
+const RAIL_ROLE_BORDER: Color = Color::Rgb(151, 202, 255);
 const DRAG: Color = Color::Rgb(230, 183, 92);
 const DRAG_SURFACE: Color = Color::Rgb(65, 55, 36);
 const TEXT: Color = Color::Rgb(218, 224, 232);
 const MUTED: Color = Color::Rgb(105, 116, 132);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RailRole {
+    Idle,
+    Main,
+    Drawer,
+}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum HitTarget {
     MainPane { area: Rect },
@@ -298,6 +307,11 @@ fn render_rail(frame: &mut Frame<'_>, app: &App, area: Rect) -> Vec<HitTarget> {
     let visible_slots = visible_slots as usize;
     let selected = tab.selected_rail_session();
     let first_visible = selected.saturating_add(1).saturating_sub(visible_slots);
+    let drawer_session = if app.drawer_is_visible() {
+        tab.drawer_session
+    } else {
+        None
+    };
 
     let mut targets = Vec::new();
     let mut y = area.y;
@@ -309,7 +323,13 @@ fn render_rail(frame: &mut Frame<'_>, app: &App, area: Rect) -> Vec<HitTarget> {
         .take(visible_slots)
     {
         let item_area = Rect::new(area.x, y, area.width, RAIL_ITEM_HEIGHT);
-        let active = selected == index;
+        let role = if index == tab.main_session {
+            RailRole::Main
+        } else if drawer_session == Some(index) {
+            RailRole::Drawer
+        } else {
+            RailRole::Idle
+        };
         let dragging = app.dragged_session_index() == Some(index);
         let icon = session.icon();
         let foreground = if session.is_finished() {
@@ -317,7 +337,7 @@ fn render_rail(frame: &mut Frame<'_>, app: &App, area: Rect) -> Vec<HitTarget> {
         } else {
             icon.color
         };
-        render_rail_item(frame, item_area, icon.glyph, foreground, active, dragging);
+        render_rail_item(frame, item_area, icon.glyph, foreground, role, dragging);
         if app.shortcut_hints_visible() && index < RAIL_HINTS.len() {
             render_rail_hint(frame, item_area, RAIL_HINTS[index]);
         }
@@ -330,7 +350,7 @@ fn render_rail(frame: &mut Frame<'_>, app: &App, area: Rect) -> Vec<HitTarget> {
 
     if y.saturating_add(RAIL_ITEM_HEIGHT) <= area.bottom() {
         let plus_area = Rect::new(area.x, y, area.width, RAIL_ITEM_HEIGHT);
-        render_rail_item(frame, plus_area, "+", ACTIVE, false, false);
+        render_rail_item(frame, plus_area, "+", ACTIVE, RailRole::Idle, false);
         targets.push(HitTarget::NewSession { area: plus_area });
     }
 
@@ -363,30 +383,15 @@ fn render_rail_item(
     area: Rect,
     glyph: &'static str,
     foreground: Color,
-    active: bool,
+    role: RailRole,
     dragging: bool,
 ) {
-    let background = if dragging {
-        DRAG_SURFACE
-    } else if active {
-        ACTIVE_SURFACE
-    } else {
-        RAIL
-    };
-    let edge = if dragging {
-        DRAG
-    } else if active {
-        ACTIVE
-    } else {
-        MUTED
-    };
-    frame.render_widget(
-        Block::new()
-            .borders(Borders::LEFT)
-            .border_style(Style::new().fg(edge))
-            .style(Style::new().bg(background)),
-        area,
-    );
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+
+    let background = if dragging { DRAG_SURFACE } else { RAIL };
+    frame.render_widget(Block::new().style(Style::new().bg(background)), area);
 
     let content_y = area.y.saturating_add(area.height.saturating_sub(1) / 2);
     let glyph_area = Rect::new(
@@ -401,6 +406,47 @@ fn render_rail_item(
             .style(Style::new().fg(foreground).bg(background)),
         glyph_area,
     );
+
+    let (left_symbol, left_foreground) = match (dragging, role) {
+        (true, _) => (IDLE_BORDER_GLYPH, DRAG),
+        (false, RailRole::Main) => (ROLE_BORDER_GLYPH, RAIL_ROLE_BORDER),
+        (false, RailRole::Idle | RailRole::Drawer) => (IDLE_BORDER_GLYPH, MUTED),
+    };
+    paint_rail_border(
+        frame,
+        area,
+        area.x,
+        left_symbol,
+        left_foreground,
+        background,
+    );
+    if !dragging && role == RailRole::Drawer {
+        paint_rail_border(
+            frame,
+            area,
+            area.right() - 1,
+            ROLE_BORDER_GLYPH,
+            RAIL_ROLE_BORDER,
+            background,
+        );
+    }
+}
+
+fn paint_rail_border(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    x: u16,
+    symbol: &'static str,
+    foreground: Color,
+    background: Color,
+) {
+    for y in area.y..area.bottom() {
+        if let Some(cell) = frame.buffer_mut().cell_mut((x, y)) {
+            cell.set_symbol(symbol)
+                .set_fg(foreground)
+                .set_bg(background);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -473,7 +519,7 @@ mod tests {
 
         let rendered = terminal
             .draw(|frame| {
-                render_rail_item(frame, frame.area(), "P", color, false, false);
+                render_rail_item(frame, frame.area(), "P", color, RailRole::Idle, false);
             })
             .unwrap();
         let glyph = &rendered.buffer[(2, 1)];
@@ -481,6 +527,54 @@ mod tests {
         assert_eq!(glyph.symbol(), "P");
         assert_eq!(glyph.fg, color);
         assert_eq!(glyph.bg, RAIL);
+        for y in 0..3 {
+            let edge = &rendered.buffer[(0, y)];
+            assert_eq!(edge.symbol(), IDLE_BORDER_GLYPH);
+            assert_eq!(edge.fg, MUTED);
+            assert_eq!(edge.bg, RAIL);
+        }
+    }
+
+    #[test]
+    fn rail_roles_repaint_every_edge_row_consistently() {
+        let process_color = Color::Rgb(116, 156, 205);
+        let backend = TestBackend::new(10, 3);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        let rendered = terminal
+            .draw(|frame| {
+                render_rail_item(
+                    frame,
+                    Rect::new(0, 0, 5, 3),
+                    "M",
+                    process_color,
+                    RailRole::Main,
+                    false,
+                );
+                render_rail_item(
+                    frame,
+                    Rect::new(5, 0, 5, 3),
+                    "D",
+                    process_color,
+                    RailRole::Drawer,
+                    false,
+                );
+            })
+            .unwrap();
+        let main_glyph = &rendered.buffer[(2, 1)];
+        let drawer_glyph = &rendered.buffer[(7, 1)];
+        for y in 0..3 {
+            let main_edge = &rendered.buffer[(0, y)];
+            let drawer_edge = &rendered.buffer[(9, y)];
+            assert_eq!(main_edge.symbol(), ROLE_BORDER_GLYPH);
+            assert_eq!(main_edge.fg, RAIL_ROLE_BORDER);
+            assert_eq!(main_edge.bg, RAIL);
+            assert_eq!(drawer_edge.symbol(), ROLE_BORDER_GLYPH);
+            assert_eq!(drawer_edge.fg, RAIL_ROLE_BORDER);
+            assert_eq!(drawer_edge.bg, RAIL);
+        }
+        assert_eq!(main_glyph.bg, RAIL);
+        assert_eq!(drawer_glyph.bg, RAIL);
     }
 
     #[test]
@@ -539,22 +633,92 @@ mod tests {
     }
 
     #[test]
+    fn rail_role_borders_distinguish_main_and_drawer_shells() {
+        let mut app = App::new(ViewportSize::new(29, 95), EventSender::disconnected())
+            .expect("spawn main shell");
+        app.add_session(ViewportSize::new(29, 95))
+            .expect("spawn drawer shell");
+        let main_session = app.active_tab().main_session;
+        let drawer_session = app
+            .active_tab()
+            .drawer_session
+            .expect("drawer shell assigned");
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut targets = Vec::new();
+
+        {
+            let rendered = terminal
+                .draw(|frame| targets = render(frame, &app))
+                .unwrap();
+            assert_eq!(
+                rail_item_background(rendered.buffer, &targets, main_session),
+                RAIL
+            );
+            assert_eq!(
+                rail_item_left_border(rendered.buffer, &targets, main_session).fg,
+                RAIL_ROLE_BORDER
+            );
+            assert_eq!(
+                rail_item_left_border(rendered.buffer, &targets, main_session).symbol(),
+                ROLE_BORDER_GLYPH
+            );
+            assert_eq!(
+                rail_item_background(rendered.buffer, &targets, drawer_session),
+                RAIL
+            );
+        }
+
+        double_click_rail(&mut app);
+        assert!(app.drawer_is_visible());
+        {
+            let rendered = terminal
+                .draw(|frame| targets = render(frame, &app))
+                .unwrap();
+            assert_eq!(
+                rail_item_background(rendered.buffer, &targets, main_session),
+                RAIL
+            );
+            assert_eq!(
+                rail_item_left_border(rendered.buffer, &targets, main_session).fg,
+                RAIL_ROLE_BORDER
+            );
+            assert_eq!(
+                rail_item_left_border(rendered.buffer, &targets, main_session).symbol(),
+                ROLE_BORDER_GLYPH
+            );
+            assert_eq!(
+                rail_item_background(rendered.buffer, &targets, drawer_session),
+                RAIL
+            );
+            assert_eq!(
+                rail_item_right_border(rendered.buffer, &targets, drawer_session).fg,
+                RAIL_ROLE_BORDER
+            );
+            assert_eq!(
+                rail_item_right_border(rendered.buffer, &targets, drawer_session).symbol(),
+                ROLE_BORDER_GLYPH
+            );
+        }
+    }
+
+    #[test]
     fn dragged_rail_item_uses_grabbed_surface() {
         let backend = TestBackend::new(5, 3);
         let mut terminal = Terminal::new(backend).unwrap();
 
         let rendered = terminal
             .draw(|frame| {
-                render_rail_item(frame, frame.area(), "P", TEXT, true, true);
+                render_rail_item(frame, frame.area(), "P", TEXT, RailRole::Main, true);
             })
             .unwrap();
-        let marker = &rendered.buffer[(0, 0)];
-
         let glyph = &rendered.buffer[(2, 1)];
-
-        assert_eq!(marker.symbol(), "│");
-        assert_eq!(marker.fg, DRAG);
-        assert_eq!(marker.bg, DRAG_SURFACE);
+        for y in 0..3 {
+            let edge = &rendered.buffer[(0, y)];
+            assert_eq!(edge.symbol(), IDLE_BORDER_GLYPH);
+            assert_eq!(edge.fg, DRAG);
+            assert_eq!(edge.bg, DRAG_SURFACE);
+        }
         assert_eq!(glyph.bg, DRAG_SURFACE);
     }
 
@@ -598,11 +762,16 @@ mod tests {
         assert!(app.update_shortcut_hints(started + Duration::from_secs(1)));
     }
     fn open_drawer(app: &mut App) {
+        app.add_session(ViewportSize::new(29, 95))
+            .expect("spawn second shell");
+        double_click_rail(app);
+    }
+
+    fn double_click_rail(app: &mut App) {
         use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
         let main_size = ViewportSize::new(29, 95);
         let drawer_size = ViewportSize::new(29, 40);
-        app.add_session(main_size).expect("spawn second shell");
         let targets = [HitTarget::SessionRail {
             area: Rect::new(95, 12, 5, 9),
         }];
@@ -626,5 +795,45 @@ mod tests {
                 .unwrap();
             }
         }
+    }
+
+    fn rail_item_background(
+        buffer: &ratatui::buffer::Buffer,
+        targets: &[HitTarget],
+        index: usize,
+    ) -> Color {
+        let area = rail_item_area(targets, index);
+        buffer[(area.x + 2, area.y + 1)].bg
+    }
+
+    fn rail_item_left_border<'a>(
+        buffer: &'a ratatui::buffer::Buffer,
+        targets: &[HitTarget],
+        index: usize,
+    ) -> &'a ratatui::buffer::Cell {
+        let area = rail_item_area(targets, index);
+        &buffer[(area.x, area.y)]
+    }
+
+    fn rail_item_right_border<'a>(
+        buffer: &'a ratatui::buffer::Buffer,
+        targets: &[HitTarget],
+        index: usize,
+    ) -> &'a ratatui::buffer::Cell {
+        let area = rail_item_area(targets, index);
+        &buffer[(area.right() - 1, area.y)]
+    }
+
+    fn rail_item_area(targets: &[HitTarget], index: usize) -> Rect {
+        targets
+            .iter()
+            .find_map(|target| match target {
+                HitTarget::Session {
+                    index: target_index,
+                    area,
+                } if *target_index == index => Some(*area),
+                _ => None,
+            })
+            .expect("rail item target")
     }
 }

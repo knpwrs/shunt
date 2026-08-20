@@ -78,14 +78,23 @@ impl Tab {
     }
 
     fn select_drawer(&mut self, index: usize) {
-        if index == self.main_session {
-            if let Some(previous_drawer) = self.drawer_session {
-                self.main_session = previous_drawer;
-                self.drawer_session = Some(index);
-            }
-        } else {
-            self.drawer_session = Some(index);
+        let previous_main = self.main_session;
+        if index == previous_main {
+            let Some(drawer_index) = self.drawer_session.filter(|&drawer| drawer != index) else {
+                return;
+            };
+            self.main_session = drawer_index;
+            self.drawer_session = Some(previous_main);
+            self.focus = PaneFocus::Drawer;
+            return;
         }
+        if self.drawer_session == Some(index) {
+            self.main_session = index;
+            self.drawer_session = Some(previous_main);
+            self.focus = PaneFocus::Main;
+            return;
+        }
+        self.drawer_session = Some(index);
         self.focus = PaneFocus::Drawer;
     }
 
@@ -827,9 +836,29 @@ mod tests {
             app.handle_shortcut_key(option_character('C'), now),
             ShortcutAction::Redraw
         );
-        assert_eq!(app.active_tab().main_session, 0);
-        assert_eq!(app.active_tab().drawer_session, Some(2));
+        assert_eq!(app.active_tab().main_session, 2);
+        assert_eq!(app.active_tab().drawer_session, Some(0));
+        assert_eq!(app.active_tab().focus, PaneFocus::Main);
+    }
+
+    #[test]
+    fn option_letter_for_the_main_shell_swaps_the_open_panes() {
+        let mut app = app_with_three_shells();
+        let now = Instant::now();
+        app.active_tab_mut().drawer_open = true;
+        let previous_main = app.active_tab().main_session;
+        let previous_drawer = app.active_tab().drawer_session.unwrap();
+        let main = Arc::clone(&app.active_tab().sessions[previous_main].parser);
+
+        assert_eq!(
+            app.handle_shortcut_key(option_character('c'), now),
+            ShortcutAction::Redraw
+        );
+
+        assert_eq!(app.active_tab().main_session, previous_drawer);
+        assert_eq!(app.active_tab().drawer_session, Some(previous_main));
         assert_eq!(app.active_tab().focus, PaneFocus::Drawer);
+        assert!(Arc::ptr_eq(&app.focused_session_mut().parser, &main));
     }
 
     #[test]
@@ -910,21 +939,50 @@ mod tests {
     }
 
     #[test]
-    fn selecting_the_main_shell_for_the_drawer_swaps_the_visible_shells() {
+    fn clicking_the_main_shell_icon_while_open_swaps_the_main_and_drawer_shells() {
         let mut app = app_with_three_shells();
         let targets = session_targets();
         app.active_tab_mut().drawer_open = true;
         let previous_main = app.active_tab().main_session;
         let previous_drawer = app.active_tab().drawer_session.unwrap();
+        let main = Arc::clone(&app.active_tab().sessions[previous_main].parser);
+        let drawer = Arc::clone(&app.active_tab().sessions[previous_drawer].parser);
 
         click(&mut app, &targets, 97, 7);
 
         assert_eq!(app.active_tab().main_session, previous_drawer);
         assert_eq!(app.active_tab().drawer_session, Some(previous_main));
-        assert_ne!(
-            app.active_tab().drawer_session,
-            Some(app.active_tab().main_session)
-        );
+        assert_eq!(app.active_tab().focus, PaneFocus::Drawer);
+        assert!(Arc::ptr_eq(
+            &app.active_tab().sessions[app.active_tab().main_session].parser,
+            &drawer
+        ));
+        assert!(Arc::ptr_eq(
+            &app.active_tab().sessions[app.active_tab().drawer_session.unwrap()].parser,
+            &main
+        ));
+    }
+
+    #[test]
+    fn clicking_the_drawer_shell_icon_while_open_swaps_the_main_and_drawer_shells() {
+        let mut app = app_with_three_shells();
+        let targets = session_targets();
+        app.active_tab_mut().drawer_open = true;
+        let previous_main = app.active_tab().main_session;
+        let previous_drawer = app.active_tab().drawer_session.unwrap();
+        let main = Arc::clone(&app.active_tab().sessions[previous_main].parser);
+        let drawer = Arc::clone(&app.active_tab().sessions[previous_drawer].parser);
+
+        click(&mut app, &targets, 97, 1);
+
+        assert_eq!(app.active_tab().main_session, previous_drawer);
+        assert_eq!(app.active_tab().drawer_session, Some(previous_main));
+        assert_eq!(app.active_tab().focus, PaneFocus::Main);
+        assert!(Arc::ptr_eq(&app.focused_session_mut().parser, &drawer));
+        assert!(Arc::ptr_eq(
+            &app.active_tab().sessions[app.active_tab().drawer_session.unwrap()].parser,
+            &main
+        ));
     }
 
     #[test]
