@@ -743,10 +743,12 @@ mod tests {
             assert_ne!(icon.symbol(), *expected);
         }
 
-        assert!(!RAIL_SHORTCUT_HINTS.contains(&"n"));
-        assert!(!RAIL_SHORTCUT_HINTS.contains(&"t"));
-        assert_eq!(RAIL_SHORTCUT_HINTS[13], "o");
-        assert_eq!(RAIL_SHORTCUT_HINTS[18], "u");
+        for reserved in ["b", "f", "h", "j", "k", "l", "n", "t"] {
+            assert!(!RAIL_SHORTCUT_HINTS.contains(&reserved));
+        }
+        assert_eq!(RAIL_SHORTCUT_HINTS[6], "m");
+        assert_eq!(RAIL_SHORTCUT_HINTS[7], "o");
+        assert_eq!(RAIL_SHORTCUT_HINTS[12], "u");
 
         let new_tab = targets
             .iter()

@@ -17,9 +17,8 @@ use crate::{
 };
 
 pub(crate) const RAIL_WIDTH: u16 = 5;
-pub(crate) const RAIL_SHORTCUT_HINTS: [&str; 24] = [
-    "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "o", "p", "q", "r", "s", "u",
-    "v", "w", "x", "y", "z",
+pub(crate) const RAIL_SHORTCUT_HINTS: [&str; 18] = [
+    "a", "c", "d", "e", "g", "i", "m", "o", "p", "q", "r", "s", "u", "v", "w", "x", "y", "z",
 ];
 const DEFAULT_DRAWER_WIDTH: u16 = 40;
 const MIN_PANE_WIDTH: u16 = 20;
@@ -32,6 +31,16 @@ fn rail_shortcut_index(character: char) -> Option<usize> {
     RAIL_SHORTCUT_HINTS
         .iter()
         .position(|hint| hint.as_bytes()[0] == key)
+}
+
+fn adjacent_index(current: usize, len: usize, down: bool) -> usize {
+    if down {
+        (current + 1) % len
+    } else if current == 0 {
+        len - 1
+    } else {
+        current - 1
+    }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PaneFocus {
@@ -215,6 +224,18 @@ struct RailClick {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NavigationShortcut {
+    RailDown,
+    RailUp,
+    FocusDrawer,
+    FocusMain,
+    TabPrevious,
+    TabNext,
+    MoveTabLeft,
+    MoveTabRight,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ShortcutAction {
     Forward,
     Consumed,
@@ -395,6 +416,50 @@ impl App {
             return ShortcutAction::Forward;
         }
 
+        let shifted = key.modifiers.contains(KeyModifiers::SHIFT);
+        let navigation = match key.code {
+            KeyCode::Down => Some(NavigationShortcut::RailDown),
+            KeyCode::Up => Some(NavigationShortcut::RailUp),
+            KeyCode::Right => Some(NavigationShortcut::FocusDrawer),
+            KeyCode::Left => Some(NavigationShortcut::FocusMain),
+            KeyCode::Char(character) => match character.to_ascii_lowercase() {
+                // Ghostty's default macOS keybindings encode Option-Left/Right as Esc+b/f,
+                // which Crossterm reports as Alt+b/f.
+                'j' => Some(NavigationShortcut::RailDown),
+                'k' => Some(NavigationShortcut::RailUp),
+                'l' | 'f' => Some(NavigationShortcut::FocusDrawer),
+                'h' | 'b' => Some(NavigationShortcut::FocusMain),
+                '[' if shifted => Some(NavigationShortcut::MoveTabLeft),
+                ']' if shifted => Some(NavigationShortcut::MoveTabRight),
+                '[' => Some(NavigationShortcut::TabPrevious),
+                ']' => Some(NavigationShortcut::TabNext),
+                '{' => Some(NavigationShortcut::MoveTabLeft),
+                '}' => Some(NavigationShortcut::MoveTabRight),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(navigation) = navigation {
+            if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+                return ShortcutAction::Consumed;
+            }
+            let changed = match navigation {
+                NavigationShortcut::RailDown => self.cycle_rail(true),
+                NavigationShortcut::RailUp => self.cycle_rail(false),
+                NavigationShortcut::FocusDrawer => self.focus_drawer(),
+                NavigationShortcut::FocusMain => self.focus_main(),
+                NavigationShortcut::TabPrevious => self.cycle_tabs(false),
+                NavigationShortcut::TabNext => self.cycle_tabs(true),
+                NavigationShortcut::MoveTabLeft => self.move_active_tab(false),
+                NavigationShortcut::MoveTabRight => self.move_active_tab(true),
+            };
+            return if changed {
+                ShortcutAction::Redraw
+            } else {
+                ShortcutAction::Consumed
+            };
+        }
+
         let KeyCode::Char(character) = key.code else {
             return ShortcutAction::Forward;
         };
@@ -478,6 +543,26 @@ impl App {
         changed || acknowledged
     }
 
+    fn cycle_tabs(&mut self, next: bool) -> bool {
+        if self.tabs.is_empty() {
+            return false;
+        }
+        self.select_tab(adjacent_index(self.active_tab, self.tabs.len(), next))
+    }
+
+    fn move_active_tab(&mut self, right: bool) -> bool {
+        if self.tabs.len() < 2 {
+            return false;
+        }
+        let destination = adjacent_index(self.active_tab, self.tabs.len(), right);
+        let tab = self.tabs.remove(self.active_tab);
+        self.tabs.insert(destination, tab);
+        self.active_tab = destination;
+        self.drag = None;
+        self.last_rail_click = None;
+        true
+    }
+
     fn select_session_shortcut(&mut self, index: usize) -> bool {
         let tab = &mut self.tabs[self.active_tab];
         if index >= tab.sessions.len() {
@@ -493,6 +578,69 @@ impl App {
         self.drag = None;
         self.last_rail_click = None;
         before != (tab.main_session, tab.drawer_session, tab.focus) || acknowledged
+    }
+
+    fn cycle_rail(&mut self, down: bool) -> bool {
+        let tab = &mut self.tabs[self.active_tab];
+        if tab.sessions.len() < 2 {
+            return false;
+        }
+
+        let changed = if tab.drawer_open {
+            if !tab.ensure_drawer_session() {
+                return false;
+            }
+            let Some(current) = tab.drawer_session else {
+                return false;
+            };
+            let mut target = adjacent_index(current, tab.sessions.len(), down);
+            if target == tab.main_session {
+                target = adjacent_index(target, tab.sessions.len(), down);
+            }
+            let changed = target != current || tab.focus != PaneFocus::Drawer;
+            tab.drawer_session = Some(target);
+            tab.focus = PaneFocus::Drawer;
+            changed || tab.sessions[target].clear_attention()
+        } else {
+            let current = tab.main_session;
+            let target = adjacent_index(current, tab.sessions.len(), down);
+            let acknowledged = tab.sessions[target].attention_since().is_some();
+            tab.select_main(target);
+            target != current || acknowledged
+        };
+        self.drag = None;
+        self.last_rail_click = None;
+        changed
+    }
+
+    fn focus_drawer(&mut self) -> bool {
+        let tab = &mut self.tabs[self.active_tab];
+        let was_open = tab.drawer_open;
+        if !tab.drawer_open {
+            if !tab.ensure_drawer_session() {
+                return false;
+            }
+            tab.drawer_open = true;
+        }
+        let Some(index) = tab.drawer_session else {
+            return false;
+        };
+        let changed = !was_open || tab.focus != PaneFocus::Drawer;
+        tab.focus = PaneFocus::Drawer;
+        let acknowledged = tab.sessions[index].clear_attention();
+        self.drag = None;
+        self.last_rail_click = None;
+        changed || acknowledged
+    }
+
+    fn focus_main(&mut self) -> bool {
+        let tab = &mut self.tabs[self.active_tab];
+        let changed = tab.focus != PaneFocus::Main;
+        tab.focus = PaneFocus::Main;
+        let acknowledged = tab.sessions[tab.main_session].clear_attention();
+        self.drag = None;
+        self.last_rail_click = None;
+        changed || acknowledged
     }
 
     pub(crate) fn is_visible_session(&self, id: SessionId) -> bool {
@@ -926,10 +1074,7 @@ mod tests {
     const DRAWER_SIZE: ViewportSize = ViewportSize::new(24, 35);
     #[test]
     fn option_number_switches_tabs_by_visible_position() {
-        let mut app =
-            App::new(MAIN_SIZE, EventSender::disconnected()).expect("spawn initial shell");
-        app.add_tab(MAIN_SIZE).expect("spawn second tab");
-        app.add_tab(MAIN_SIZE).expect("spawn third tab");
+        let mut app = app_with_three_tabs();
         let now = Instant::now();
 
         assert_eq!(
@@ -947,6 +1092,73 @@ mod tests {
             ShortcutAction::Consumed
         );
         assert_eq!(app.active_tab, 2);
+    }
+
+    #[test]
+    fn option_brackets_cycle_tabs_with_wrapping() {
+        let mut app = app_with_three_tabs();
+        let now = Instant::now();
+        assert_eq!(app.active_tab, 2);
+
+        for (character, expected) in [(']', 0), ('[', 2), ('[', 1), (']', 2)] {
+            assert_eq!(
+                app.handle_shortcut_key(option_character(character), now),
+                ShortcutAction::Redraw
+            );
+            assert_eq!(app.active_tab, expected);
+        }
+    }
+
+    #[test]
+    fn option_braces_move_the_active_tab_with_wrapping() {
+        let mut app = app_with_three_tabs();
+        let original = tab_ids(&app);
+        let now = Instant::now();
+
+        assert_eq!(
+            app.handle_shortcut_key(option_character('}'), now),
+            ShortcutAction::Redraw
+        );
+        assert_eq!(app.active_tab, 0);
+        assert_eq!(tab_ids(&app), [original[2], original[0], original[1]]);
+
+        assert_eq!(
+            app.handle_shortcut_key(option_character('{'), now),
+            ShortcutAction::Redraw
+        );
+        assert_eq!(app.active_tab, 2);
+        assert_eq!(tab_ids(&app), original);
+
+        assert_eq!(
+            app.handle_shortcut_key(option_character('{'), now),
+            ShortcutAction::Redraw
+        );
+        assert_eq!(app.active_tab, 1);
+        assert_eq!(tab_ids(&app), [original[0], original[2], original[1]]);
+
+        assert_eq!(
+            app.handle_shortcut_key(
+                key_code(KeyCode::Char(']'), KeyModifiers::ALT | KeyModifiers::SHIFT,),
+                now
+            ),
+            ShortcutAction::Redraw
+        );
+        assert_eq!(app.active_tab, 2);
+        assert_eq!(tab_ids(&app), original);
+    }
+
+    #[test]
+    fn bracket_keys_without_option_are_forwarded() {
+        let mut app = app_with_three_tabs();
+        for character in ['[', ']', '{', '}'] {
+            assert_eq!(
+                app.handle_shortcut_key(
+                    key_code(KeyCode::Char(character), KeyModifiers::NONE),
+                    Instant::now(),
+                ),
+                ShortcutAction::Forward
+            );
+        }
     }
 
     #[test]
@@ -977,13 +1189,18 @@ mod tests {
     }
 
     #[test]
-    fn rail_shortcut_positions_skip_reserved_n_and_t() {
-        assert_eq!(rail_shortcut_index('m'), Some(12));
-        assert_eq!(rail_shortcut_index('n'), None);
-        assert_eq!(rail_shortcut_index('o'), Some(13));
-        assert_eq!(rail_shortcut_index('s'), Some(17));
-        assert_eq!(rail_shortcut_index('t'), None);
-        assert_eq!(rail_shortcut_index('u'), Some(18));
+    fn rail_shortcut_positions_skip_navigation_and_action_letters() {
+        assert_eq!(rail_shortcut_index('a'), Some(0));
+        assert_eq!(rail_shortcut_index('g'), Some(4));
+        assert_eq!(rail_shortcut_index('i'), Some(5));
+        assert_eq!(rail_shortcut_index('m'), Some(6));
+        for reserved in ['b', 'f', 'h', 'j', 'k', 'l', 'n', 't'] {
+            assert_eq!(rail_shortcut_index(reserved), None);
+        }
+        assert_eq!(rail_shortcut_index('o'), Some(7));
+        assert_eq!(rail_shortcut_index('s'), Some(11));
+        assert_eq!(rail_shortcut_index('u'), Some(12));
+        assert_eq!(rail_shortcut_index('z'), Some(17));
     }
 
     #[test]
@@ -1008,13 +1225,168 @@ mod tests {
     }
 
     #[test]
-    fn option_t_is_consumed_when_no_drawer_shell_exists() {
+    fn drawer_shortcuts_are_consumed_when_no_drawer_shell_exists() {
         let mut app =
             App::new(MAIN_SIZE, EventSender::disconnected()).expect("spawn initial shell");
+        for code in [KeyCode::Char('t'), KeyCode::Char('l'), KeyCode::Right] {
+            assert_eq!(
+                app.handle_shortcut_key(option_code(code), Instant::now()),
+                ShortcutAction::Consumed
+            );
+            assert!(!app.drawer_is_visible());
+        }
+    }
+
+    #[test]
+    fn option_jk_and_arrows_cycle_the_closed_rail_with_wrapping() {
+        let mut app = app_with_three_shells();
+        let now = Instant::now();
+        assert_eq!(app.active_tab().main_session, 2);
+
+        for (code, expected) in [
+            (KeyCode::Char('j'), 0),
+            (KeyCode::Down, 1),
+            (KeyCode::Char('k'), 0),
+            (KeyCode::Up, 2),
+        ] {
+            assert_eq!(
+                app.handle_shortcut_key(option_code(code), now),
+                ShortcutAction::Redraw
+            );
+            assert_eq!(app.active_tab().main_session, expected);
+            assert!(!app.drawer_is_visible());
+        }
+
         assert_eq!(
-            app.handle_shortcut_key(option_character('t'), Instant::now()),
-            ShortcutAction::Consumed
+            app.handle_shortcut_key(
+                KeyEvent::new_with_kind(KeyCode::Down, KeyModifiers::ALT, KeyEventKind::Repeat,),
+                now,
+            ),
+            ShortcutAction::Redraw
         );
+        assert_eq!(app.active_tab().main_session, 0);
+    }
+
+    #[test]
+    fn open_drawer_cycle_skips_the_main_without_swapping_roles() {
+        let mut app = app_with_three_shells();
+        let now = Instant::now();
+        let main_index = app.active_tab().main_session;
+        let main = Arc::clone(&app.active_tab().sessions[main_index].parser);
+        assert_eq!(
+            app.handle_shortcut_key(option_character('t'), now),
+            ShortcutAction::Redraw
+        );
+        assert_eq!(app.active_tab().drawer_session, Some(0));
+
+        for (code, expected_drawer) in [
+            (KeyCode::Char('j'), 1),
+            (KeyCode::Down, 0),
+            (KeyCode::Char('k'), 1),
+            (KeyCode::Up, 0),
+        ] {
+            assert_eq!(
+                app.handle_shortcut_key(option_code(code), now),
+                ShortcutAction::Redraw
+            );
+            assert_eq!(app.active_tab().main_session, main_index);
+            assert_eq!(app.active_tab().drawer_session, Some(expected_drawer));
+            assert_eq!(app.active_tab().focus, PaneFocus::Drawer);
+            assert!(Arc::ptr_eq(
+                &app.active_tab().sessions[main_index].parser,
+                &main
+            ));
+        }
+    }
+    #[test]
+    fn open_two_shell_drawer_cycle_never_swaps_the_only_roles() {
+        let mut app =
+            App::new(MAIN_SIZE, EventSender::disconnected()).expect("spawn initial shell");
+        app.add_session(MAIN_SIZE).expect("spawn drawer shell");
+        let now = Instant::now();
+        let main_index = app.active_tab().main_session;
+        let drawer_index = app.active_tab().drawer_session;
+        assert_eq!(
+            app.handle_shortcut_key(option_character('t'), now),
+            ShortcutAction::Redraw
+        );
+
+        for code in [
+            KeyCode::Char('j'),
+            KeyCode::Down,
+            KeyCode::Char('k'),
+            KeyCode::Up,
+        ] {
+            assert_eq!(
+                app.handle_shortcut_key(option_code(code), now),
+                ShortcutAction::Consumed
+            );
+            assert_eq!(app.active_tab().main_session, main_index);
+            assert_eq!(app.active_tab().drawer_session, drawer_index);
+        }
+    }
+
+    #[test]
+    fn option_hl_and_horizontal_arrows_focus_panes() {
+        let mut app = app_with_three_shells();
+        let now = Instant::now();
+        let main_index = app.active_tab().main_session;
+        let drawer_index = app.active_tab().drawer_session;
+
+        assert_eq!(
+            app.handle_shortcut_key(option_code(KeyCode::Right), now),
+            ShortcutAction::Redraw
+        );
+        assert!(app.drawer_is_visible());
+        assert_eq!(app.active_tab().main_session, main_index);
+        assert_eq!(app.active_tab().drawer_session, drawer_index);
+        assert_eq!(app.active_tab().focus, PaneFocus::Drawer);
+
+        for (code, expected_focus) in [
+            (KeyCode::Left, PaneFocus::Main),
+            (KeyCode::Char('l'), PaneFocus::Drawer),
+            (KeyCode::Char('h'), PaneFocus::Main),
+        ] {
+            assert_eq!(
+                app.handle_shortcut_key(option_code(code), now),
+                ShortcutAction::Redraw
+            );
+            assert!(app.drawer_is_visible());
+            assert_eq!(app.active_tab().focus, expected_focus);
+        }
+    }
+
+    #[test]
+    fn ghostty_option_arrow_fallbacks_focus_panes() {
+        let mut app = app_with_three_shells();
+        let now = Instant::now();
+
+        assert_eq!(
+            app.handle_shortcut_key(option_character('f'), now),
+            ShortcutAction::Redraw
+        );
+        assert!(app.drawer_is_visible());
+        assert_eq!(app.active_tab().focus, PaneFocus::Drawer);
+
+        assert_eq!(
+            app.handle_shortcut_key(option_character('b'), now),
+            ShortcutAction::Redraw
+        );
+        assert!(app.drawer_is_visible());
+        assert_eq!(app.active_tab().focus, PaneFocus::Main);
+    }
+
+    #[test]
+    fn navigation_keys_without_option_are_forwarded() {
+        let mut app = app_with_three_shells();
+        let initial_main = app.active_tab().main_session;
+        for code in [KeyCode::Char('j'), KeyCode::Down, KeyCode::Left] {
+            assert_eq!(
+                app.handle_shortcut_key(key_code(code, KeyModifiers::NONE), Instant::now()),
+                ShortcutAction::Forward
+            );
+        }
+        assert_eq!(app.active_tab().main_session, initial_main);
         assert!(!app.drawer_is_visible());
     }
 
@@ -1031,7 +1403,7 @@ mod tests {
 
         app.active_tab_mut().drawer_open = true;
         assert_eq!(
-            app.handle_shortcut_key(option_character('C'), now),
+            app.handle_shortcut_key(option_character('D'), now),
             ShortcutAction::Redraw
         );
         assert_eq!(app.active_tab().main_session, 2);
@@ -1049,7 +1421,7 @@ mod tests {
         let main = Arc::clone(&app.active_tab().sessions[previous_main].parser);
 
         assert_eq!(
-            app.handle_shortcut_key(option_character('c'), now),
+            app.handle_shortcut_key(option_character('d'), now),
             ShortcutAction::Redraw
         );
 
@@ -1374,6 +1746,18 @@ mod tests {
         assert!(Arc::ptr_eq(&app.active_tab().sessions[0].parser, &selected));
     }
 
+    fn app_with_three_tabs() -> App {
+        let mut app =
+            App::new(MAIN_SIZE, EventSender::disconnected()).expect("spawn initial shell");
+        app.add_tab(MAIN_SIZE).expect("spawn second tab");
+        app.add_tab(MAIN_SIZE).expect("spawn third tab");
+        app
+    }
+
+    fn tab_ids(app: &App) -> Vec<SessionId> {
+        app.tabs.iter().map(|tab| tab.sessions[0].id()).collect()
+    }
+
     fn app_with_three_shells() -> App {
         let mut app =
             App::new(MAIN_SIZE, EventSender::disconnected()).expect("spawn initial shell");
@@ -1490,11 +1874,15 @@ mod tests {
         );
     }
     fn option_character(character: char) -> KeyEvent {
-        KeyEvent::new_with_kind(
-            KeyCode::Char(character),
-            KeyModifiers::ALT,
-            KeyEventKind::Press,
-        )
+        option_code(KeyCode::Char(character))
+    }
+
+    fn option_code(code: KeyCode) -> KeyEvent {
+        key_code(code, KeyModifiers::ALT)
+    }
+
+    fn key_code(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new_with_kind(code, modifiers, KeyEventKind::Press)
     }
 
     fn option_modifier(kind: KeyEventKind) -> KeyEvent {
