@@ -16,11 +16,22 @@ use crate::{
 };
 
 pub(crate) const RAIL_WIDTH: u16 = 5;
+pub(crate) const RAIL_SHORTCUT_HINTS: [&str; 25] = [
+    "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "o", "p", "q", "r", "s", "t",
+    "u", "v", "w", "x", "y", "z",
+];
 const DEFAULT_DRAWER_WIDTH: u16 = 40;
 const MIN_PANE_WIDTH: u16 = 20;
 const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(400);
 const SHORTCUT_HINT_DELAY: Duration = Duration::from_millis(350);
 
+fn rail_shortcut_index(character: char) -> Option<usize> {
+    character.is_ascii_lowercase().then_some(())?;
+    let key = character as u8;
+    RAIL_SHORTCUT_HINTS
+        .iter()
+        .position(|hint| hint.as_bytes()[0] == key)
+}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PaneFocus {
     Main,
@@ -183,6 +194,8 @@ pub(crate) enum ShortcutAction {
     Forward,
     Consumed,
     Redraw,
+    NewSession,
+    NewTab,
 }
 
 #[derive(Debug, Default)]
@@ -305,10 +318,22 @@ impl App {
         let KeyCode::Char(character) = key.code else {
             return ShortcutAction::Forward;
         };
-        let target = match character.to_ascii_lowercase() {
+        let character = character.to_ascii_lowercase();
+        if character == 'n' {
+            if key.kind != KeyEventKind::Press {
+                return ShortcutAction::Consumed;
+            }
+            return if key.modifiers.contains(KeyModifiers::SHIFT)
+                || matches!(key.code, KeyCode::Char(character) if character.is_ascii_uppercase())
+            {
+                ShortcutAction::NewTab
+            } else {
+                ShortcutAction::NewSession
+            };
+        }
+        let target = match character {
             tab @ '1'..='9' => Some((true, tab as usize - '1' as usize)),
-            session @ 'a'..='z' => Some((false, session as usize - 'a' as usize)),
-            _ => None,
+            session => rail_shortcut_index(session).map(|index| (false, index)),
         };
         let Some((tab_shortcut, index)) = target else {
             return ShortcutAction::Forward;
@@ -818,6 +843,40 @@ mod tests {
             ShortcutAction::Consumed
         );
         assert_eq!(app.active_tab, 2);
+    }
+
+    #[test]
+    fn option_n_is_reserved_for_shell_and_tab_creation() {
+        let mut app =
+            App::new(MAIN_SIZE, EventSender::disconnected()).expect("spawn initial shell");
+        let now = Instant::now();
+
+        assert_eq!(
+            app.handle_shortcut_key(option_character('n'), now),
+            ShortcutAction::NewSession
+        );
+        assert_eq!(
+            app.handle_shortcut_key(option_character('N'), now),
+            ShortcutAction::NewTab
+        );
+        assert_eq!(
+            app.handle_shortcut_key(
+                KeyEvent::new_with_kind(
+                    KeyCode::Char('n'),
+                    KeyModifiers::ALT | KeyModifiers::SHIFT,
+                    KeyEventKind::Press,
+                ),
+                now,
+            ),
+            ShortcutAction::NewTab
+        );
+    }
+
+    #[test]
+    fn rail_shortcut_positions_skip_reserved_n() {
+        assert_eq!(rail_shortcut_index('m'), Some(12));
+        assert_eq!(rail_shortcut_index('n'), None);
+        assert_eq!(rail_shortcut_index('o'), Some(13));
     }
 
     #[test]

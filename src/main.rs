@@ -213,6 +213,21 @@ fn handle_event(
                 }
                 ShortcutAction::Consumed => {}
                 ShortcutAction::Redraw => scheduler.request(),
+                ShortcutAction::NewSession => {
+                    let sizes = ui::pane_sizes(*screen, app);
+                    let size = if app.drawer_is_visible() {
+                        sizes.drawer
+                    } else {
+                        sizes.main
+                    };
+                    app.add_session(size)?;
+                    scheduler.request();
+                }
+                ShortcutAction::NewTab => {
+                    let sizes = ui::pane_sizes(*screen, app);
+                    app.add_tab(sizes.main)?;
+                    scheduler.request();
+                }
             },
             Event::Paste(text) => {
                 let session = app.focused_session_mut();
@@ -337,5 +352,64 @@ mod tests {
             DISABLE_MOUSE_CAPTURE,
             "\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1006l"
         );
+    }
+
+    #[test]
+    fn option_n_creates_a_shell_in_the_active_tab() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+        let mut app = App::new(
+            session::ViewportSize::new(29, 95),
+            EventSender::disconnected(),
+        )
+        .expect("spawn initial shell");
+        let mut scheduler = PresentationScheduler::new(FRAME_INTERVAL);
+        let mut screen = Rect::new(0, 0, 100, 30);
+
+        handle_event(
+            AppEvent::Terminal(Ok(Event::Key(KeyEvent::new_with_kind(
+                KeyCode::Char('n'),
+                KeyModifiers::ALT,
+                KeyEventKind::Press,
+            )))),
+            &mut app,
+            &mut scheduler,
+            &[],
+            &mut screen,
+        )
+        .expect("handle Option-n");
+
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.active_tab().sessions.len(), 2);
+    }
+
+    #[test]
+    fn option_shift_n_creates_and_selects_a_tab() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+        let mut app = App::new(
+            session::ViewportSize::new(29, 95),
+            EventSender::disconnected(),
+        )
+        .expect("spawn initial shell");
+        let mut scheduler = PresentationScheduler::new(FRAME_INTERVAL);
+        let mut screen = Rect::new(0, 0, 100, 30);
+
+        handle_event(
+            AppEvent::Terminal(Ok(Event::Key(KeyEvent::new_with_kind(
+                KeyCode::Char('N'),
+                KeyModifiers::ALT | KeyModifiers::SHIFT,
+                KeyEventKind::Press,
+            )))),
+            &mut app,
+            &mut scheduler,
+            &[],
+            &mut screen,
+        )
+        .expect("handle Option-Shift-n");
+
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.active_tab, 1);
+        assert_eq!(app.active_tab().sessions.len(), 1);
     }
 }

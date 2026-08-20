@@ -8,7 +8,7 @@ use ratatui::{
 use tui_term::widget::PseudoTerminal;
 
 use crate::{
-    app::{App, RAIL_WIDTH},
+    app::{App, RAIL_SHORTCUT_HINTS, RAIL_WIDTH},
     session::ViewportSize,
 };
 
@@ -18,10 +18,6 @@ const ACTION_WIDTH: u16 = 3;
 const ROLE_BORDER_GLYPH: &str = "┃";
 const IDLE_BORDER_GLYPH: &str = "│";
 const TAB_HINTS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
-const RAIL_HINTS: [&str; 26] = [
-    "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s",
-    "t", "u", "v", "w", "x", "y", "z",
-];
 
 const CANVAS: Color = Color::Rgb(10, 12, 16);
 const CHROME: Color = Color::Rgb(20, 24, 31);
@@ -282,6 +278,16 @@ fn render_tabs(frame: &mut Frame<'_>, app: &App, area: Rect) -> Vec<HitTarget> {
             ),
             plus_area,
         );
+        if app.shortcut_hints_visible() && plus_area.width >= 2 {
+            frame.render_widget(
+                Paragraph::new("N").style(
+                    Style::new()
+                        .fg(DRAG)
+                        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+                ),
+                Rect::new(plus_area.x, plus_area.y, 1, plus_area.height),
+            );
+        }
         targets.push(HitTarget::NewTab { area: plus_area });
     }
     targets.push(HitTarget::TabStrip { area });
@@ -338,8 +344,8 @@ fn render_rail(frame: &mut Frame<'_>, app: &App, area: Rect) -> Vec<HitTarget> {
             icon.color
         };
         render_rail_item(frame, item_area, icon.glyph, foreground, role, dragging);
-        if app.shortcut_hints_visible() && index < RAIL_HINTS.len() {
-            render_rail_hint(frame, item_area, RAIL_HINTS[index]);
+        if app.shortcut_hints_visible() && index < RAIL_SHORTCUT_HINTS.len() {
+            render_rail_hint(frame, item_area, RAIL_SHORTCUT_HINTS[index]);
         }
         targets.push(HitTarget::Session {
             index,
@@ -351,6 +357,9 @@ fn render_rail(frame: &mut Frame<'_>, app: &App, area: Rect) -> Vec<HitTarget> {
     if y.saturating_add(RAIL_ITEM_HEIGHT) <= area.bottom() {
         let plus_area = Rect::new(area.x, y, area.width, RAIL_ITEM_HEIGHT);
         render_rail_item(frame, plus_area, "+", ACTIVE, RailRole::Idle, false);
+        if app.shortcut_hints_visible() {
+            render_rail_hint(frame, plus_area, "n");
+        }
         targets.push(HitTarget::NewSession { area: plus_area });
     }
 
@@ -578,7 +587,7 @@ mod tests {
     }
 
     #[test]
-    fn option_hints_mark_tab_numbers_and_render_beside_rail_icons() {
+    fn option_hints_mark_tabs_shells_and_creation_actions() {
         let mut app = App::new(ViewportSize::new(29, 95), EventSender::disconnected())
             .expect("spawn first tab");
         app.add_tab(ViewportSize::new(29, 95))
@@ -610,7 +619,7 @@ mod tests {
             assert_eq!(hint.fg, DRAG);
         }
 
-        for (index, expected) in RAIL_HINTS.iter().take(2).enumerate() {
+        for (index, expected) in RAIL_SHORTCUT_HINTS.iter().take(2).enumerate() {
             let area = targets
                 .iter()
                 .find_map(|target| match target {
@@ -630,6 +639,38 @@ mod tests {
             assert_eq!(icon.symbol(), app.active_tab().sessions[index].icon().glyph);
             assert_ne!(icon.symbol(), *expected);
         }
+
+        assert!(!RAIL_SHORTCUT_HINTS.contains(&"n"));
+        assert_eq!(RAIL_SHORTCUT_HINTS[13], "o");
+
+        let new_tab = targets
+            .iter()
+            .find_map(|target| match target {
+                HitTarget::NewTab { area } => Some(*area),
+                _ => None,
+            })
+            .expect("new tab target");
+        assert_eq!(rendered.buffer[(new_tab.x, new_tab.y)].symbol(), "N");
+        assert_eq!(rendered.buffer[(new_tab.x, new_tab.y)].fg, DRAG);
+        assert_eq!(rendered.buffer[(new_tab.x + 1, new_tab.y)].symbol(), "+");
+
+        let new_session = targets
+            .iter()
+            .find_map(|target| match target {
+                HitTarget::NewSession { area } => Some(*area),
+                _ => None,
+            })
+            .expect("new session target");
+        let hint_x = new_session
+            .x
+            .checked_sub(1)
+            .expect("rail has room for hint");
+        assert_eq!(rendered.buffer[(hint_x, new_session.y + 1)].symbol(), "n");
+        assert_eq!(rendered.buffer[(hint_x, new_session.y + 1)].fg, DRAG);
+        assert_eq!(
+            rendered.buffer[(new_session.x + 2, new_session.y + 1)].symbol(),
+            "+"
+        );
     }
 
     #[test]
