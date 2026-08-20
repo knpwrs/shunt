@@ -9,6 +9,7 @@ use ratatui::crossterm::event::{
 };
 
 use crate::{
+    notifications::Occasion,
     process::ProcessTracker,
     runtime::EventSender,
     session::{Session, SessionId, ViewportSize},
@@ -79,6 +80,26 @@ impl Tab {
         }
     }
 
+    pub(crate) fn focused_session_index(&self) -> usize {
+        match (self.focus, self.drawer_open, self.drawer_session) {
+            (PaneFocus::Drawer, true, Some(index)) => index,
+            _ => self.main_session,
+        }
+    }
+
+    fn clear_focused_attention(&self) -> bool {
+        self.sessions
+            .get(self.focused_session_index())
+            .is_some_and(Session::clear_attention)
+    }
+
+    pub(crate) fn attention_since(&self) -> Option<Instant> {
+        self.sessions
+            .iter()
+            .filter_map(Session::attention_since)
+            .max()
+    }
+
     fn select_main(&mut self, index: usize) {
         let previous_main = self.main_session;
         if self.drawer_session == Some(index) {
@@ -86,6 +107,7 @@ impl Tab {
         }
         self.main_session = index;
         self.focus = PaneFocus::Main;
+        self.sessions[index].clear_attention();
     }
 
     fn select_drawer(&mut self, index: usize) {
@@ -97,16 +119,19 @@ impl Tab {
             self.main_session = drawer_index;
             self.drawer_session = Some(previous_main);
             self.focus = PaneFocus::Drawer;
+            self.sessions[index].clear_attention();
             return;
         }
         if self.drawer_session == Some(index) {
             self.main_session = index;
             self.drawer_session = Some(previous_main);
             self.focus = PaneFocus::Main;
+            self.sessions[index].clear_attention();
             return;
         }
         self.drawer_session = Some(index);
         self.focus = PaneFocus::Drawer;
+        self.sessions[index].clear_attention();
     }
 
     fn ensure_drawer_session(&mut self) -> bool {
@@ -270,6 +295,7 @@ pub(crate) struct App {
     drag: Option<DragState>,
     last_rail_click: Option<RailClick>,
     shortcut_hints: ShortcutHints,
+    terminal_focused: bool,
 }
 
 impl App {
@@ -285,6 +311,7 @@ impl App {
             drag: None,
             last_rail_click: None,
             shortcut_hints: ShortcutHints::default(),
+            terminal_focused: true,
         };
         app.add_tab(size)?;
         Ok(app)
@@ -305,6 +332,59 @@ impl App {
             _ => tab.main_session,
         };
         &mut tab.sessions[index]
+    }
+
+    pub(crate) fn handle_attention_requested(&self, id: SessionId, now: Instant) -> bool {
+        for (tab_index, tab) in self.tabs.iter().enumerate() {
+            let Some(session_index) = tab.sessions.iter().position(|session| session.id() == id)
+            else {
+                continue;
+            };
+            let occasions = tab.sessions[session_index].take_pending_attention();
+            if occasions.is_empty() {
+                return false;
+            }
+
+            let visible = tab_index == self.active_tab
+                && (session_index == tab.main_session
+                    || (tab.drawer_open && tab.drawer_session == Some(session_index)));
+            let selected = tab_index == self.active_tab
+                && session_index == tab.focused_session_index()
+                && self.terminal_focused;
+            let should_mark = !selected
+                && (occasions.contains(Occasion::Always)
+                    || (occasions.contains(Occasion::Unfocused) && !selected)
+                    || (occasions.contains(Occasion::Invisible) && !visible));
+
+            if should_mark {
+                tab.sessions[session_index].mark_attention(now);
+            }
+            return should_mark;
+        }
+        false
+    }
+
+    pub(crate) fn set_terminal_focused(&mut self, focused: bool, now: Instant) -> bool {
+        if self.terminal_focused == focused {
+            return false;
+        }
+        self.terminal_focused = focused;
+        if focused {
+            for tab in &self.tabs {
+                for session in &tab.sessions {
+                    session.restart_attention_animation(now);
+                }
+            }
+        }
+        true
+    }
+
+    pub(crate) const fn terminal_focused(&self) -> bool {
+        self.terminal_focused
+    }
+
+    pub(crate) fn has_attention(&self) -> bool {
+        self.tabs.iter().any(|tab| tab.attention_since().is_some())
     }
 
     pub(crate) fn handle_shortcut_key(&mut self, key: KeyEvent, now: Instant) -> ShortcutAction {
@@ -371,13 +451,19 @@ impl App {
     }
 
     fn select_tab_shortcut(&mut self, index: usize) -> bool {
-        if index >= self.tabs.len() || index == self.active_tab {
+        self.select_tab(index)
+    }
+
+    fn select_tab(&mut self, index: usize) -> bool {
+        if index >= self.tabs.len() {
             return false;
         }
+        let changed = index != self.active_tab;
         self.active_tab = index;
+        let acknowledged = self.tabs[index].clear_focused_attention();
         self.drag = None;
         self.last_rail_click = None;
-        true
+        changed || acknowledged
     }
 
     fn select_session_shortcut(&mut self, index: usize) -> bool {
@@ -386,6 +472,7 @@ impl App {
             return false;
         }
         let before = (tab.main_session, tab.drawer_session, tab.focus);
+        let acknowledged = tab.sessions[index].attention_since().is_some();
         if tab.drawer_open {
             tab.select_drawer(index);
         } else {
@@ -393,7 +480,7 @@ impl App {
         }
         self.drag = None;
         self.last_rail_click = None;
-        before != (tab.main_session, tab.drawer_session, tab.focus)
+        before != (tab.main_session, tab.drawer_session, tab.focus) || acknowledged
     }
 
     pub(crate) fn is_visible_session(&self, id: SessionId) -> bool {
@@ -595,8 +682,7 @@ impl App {
 
         match target {
             Some(HitTarget::Tab { index, .. }) if index < self.tabs.len() => {
-                self.last_rail_click = None;
-                self.active_tab = index;
+                self.select_tab(index);
                 self.drag = Some(DragState::Tab { index });
             }
             Some(HitTarget::Session { index, .. }) if index < self.active_tab().sessions.len() => {
@@ -614,11 +700,17 @@ impl App {
             }
             Some(HitTarget::MainPane { .. }) => {
                 self.last_rail_click = None;
-                self.tabs[self.active_tab].focus = PaneFocus::Main;
+                let tab = &mut self.tabs[self.active_tab];
+                tab.focus = PaneFocus::Main;
+                tab.sessions[tab.main_session].clear_attention();
             }
             Some(HitTarget::DrawerPane { .. }) if self.drawer_is_visible() => {
                 self.last_rail_click = None;
-                self.tabs[self.active_tab].focus = PaneFocus::Drawer;
+                let tab = &mut self.tabs[self.active_tab];
+                tab.focus = PaneFocus::Drawer;
+                if let Some(index) = tab.drawer_session {
+                    tab.sessions[index].clear_attention();
+                }
             }
             Some(HitTarget::SessionRail { .. }) => {
                 self.begin_rail_interaction(mouse, screen_width);
@@ -1260,6 +1352,96 @@ mod tests {
         ]
     }
 
+    #[test]
+    fn selected_focused_session_does_not_mark_attention() {
+        let app = App::new(MAIN_SIZE, EventSender::disconnected()).expect("spawn initial shell");
+        let session = &app.active_tab().sessions[0];
+        let id = session.id();
+        session.request_attention(Occasion::Always);
+
+        assert!(!app.handle_attention_requested(id, Instant::now()));
+        assert_eq!(session.attention_since(), None);
+    }
+
+    #[test]
+    fn inactive_session_marks_its_tab_until_selected() {
+        let mut app =
+            App::new(MAIN_SIZE, EventSender::disconnected()).expect("spawn initial shell");
+        let source = app.tabs[0].sessions[0].id();
+        app.add_tab(MAIN_SIZE).expect("spawn second tab");
+        let now = Instant::now();
+        app.tabs[0].sessions[0].request_attention(Occasion::Always);
+
+        assert!(app.handle_attention_requested(source, now));
+        assert_eq!(app.tabs[0].attention_since(), Some(now));
+        assert!(app.select_tab(0));
+        assert_eq!(app.tabs[0].attention_since(), None);
+    }
+
+    #[test]
+    fn unfocused_occasion_marks_selected_session_after_window_focus_loss() {
+        let mut app =
+            App::new(MAIN_SIZE, EventSender::disconnected()).expect("spawn initial shell");
+        let source = app.active_tab().sessions[0].id();
+        let now = Instant::now();
+        assert!(app.set_terminal_focused(false, now));
+        app.active_tab().sessions[0].request_attention(Occasion::Unfocused);
+
+        assert!(app.handle_attention_requested(source, now));
+        assert_eq!(app.active_tab().attention_since(), Some(now));
+    }
+
+    #[test]
+    fn selecting_a_tab_only_acknowledges_its_focused_session() {
+        let mut app = app_with_three_shells();
+        let source = app.tabs[0].sessions[0].id();
+        app.add_tab(MAIN_SIZE).expect("spawn second tab");
+        let now = Instant::now();
+        app.tabs[0].sessions[0].request_attention(Occasion::Always);
+        assert!(app.handle_attention_requested(source, now));
+
+        assert!(app.select_tab(0));
+        assert_eq!(app.tabs[0].sessions[0].attention_since(), Some(now));
+        assert!(app.select_session_shortcut(0));
+        assert_eq!(app.tabs[0].sessions[0].attention_since(), None);
+        assert_eq!(app.tabs[0].attention_since(), None);
+    }
+
+    #[test]
+    fn real_background_session_notification_marks_attention() {
+        let (mut queue, events) = crate::runtime::EventQueue::new();
+        let mut app = App::new(MAIN_SIZE, events).expect("spawn initial shell");
+        app.add_session(MAIN_SIZE)
+            .expect("spawn notification shell");
+        let source = app.active_tab().main_session;
+        let source_id = app.active_tab().sessions[source].id();
+        assert!(app.select_session_shortcut(0));
+        app.active_tab().sessions[source]
+            .write(b"printf '\\033]9;APP_PTY\\007'\r".to_vec())
+            .expect("write notification command");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && app.active_tab().sessions[source]
+                .attention_since()
+                .is_none()
+        {
+            let timeout = deadline.saturating_duration_since(Instant::now());
+            let Some(event) = queue.recv_timeout(timeout).expect("receive app event") else {
+                break;
+            };
+            if let crate::runtime::AppEvent::AttentionRequested(id) = event {
+                app.handle_attention_requested(id, Instant::now());
+            }
+        }
+
+        assert_eq!(source_id, app.active_tab().sessions[source].id());
+        assert!(
+            app.active_tab().sessions[source]
+                .attention_since()
+                .is_some()
+        );
+    }
     fn option_character(character: char) -> KeyEvent {
         KeyEvent::new_with_kind(
             KeyCode::Char(character),

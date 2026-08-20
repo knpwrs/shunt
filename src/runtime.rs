@@ -15,6 +15,7 @@ const MAX_COALESCED_DRAGS: usize = 256;
 pub(crate) enum AppEvent {
     Terminal(io::Result<Event>),
     PtyDirty(SessionId),
+    AttentionRequested(SessionId),
     ProcessChanged,
 }
 
@@ -28,6 +29,10 @@ impl EventSender {
 
     pub(crate) fn pty_dirty(&self, session: SessionId) {
         let _ = self.0.send(AppEvent::PtyDirty(session));
+    }
+
+    pub(crate) fn attention_requested(&self, session: SessionId) {
+        let _ = self.0.send(AppEvent::AttentionRequested(session));
     }
 
     pub(crate) fn process_changed(&self) {

@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use ratatui::{
     Frame,
     layout::{Alignment, Constraint, Layout, Rect},
@@ -23,6 +25,7 @@ const CANVAS: Color = Color::Rgb(10, 12, 16);
 const CHROME: Color = Color::Rgb(20, 24, 31);
 const RAIL: Color = Color::Rgb(29, 35, 45);
 const ACTIVE: Color = Color::Rgb(119, 158, 201);
+const ATTENTION: Color = Color::Rgb(214, 105, 82);
 const RAIL_ROLE_BORDER: Color = Color::Rgb(151, 202, 255);
 const DRAG: Color = Color::Rgb(230, 183, 92);
 const DRAG_SURFACE: Color = Color::Rgb(65, 55, 36);
@@ -66,7 +69,7 @@ impl HitTarget {
     }
 }
 
-pub(crate) fn render(frame: &mut Frame<'_>, app: &App) -> Vec<HitTarget> {
+pub(crate) fn render(frame: &mut Frame<'_>, app: &App, now: Instant) -> Vec<HitTarget> {
     let area = frame.area();
     let [content, tab_bar] =
         Layout::vertical([Constraint::Fill(1), Constraint::Length(TAB_BAR_HEIGHT)]).areas(area);
@@ -137,11 +140,11 @@ pub(crate) fn render(frame: &mut Frame<'_>, app: &App) -> Vec<HitTarget> {
         targets.push(HitTarget::DrawerPane { area: drawer });
     }
 
-    targets.extend(render_tabs(frame, app, bottom_bar));
+    targets.extend(render_tabs(frame, app, bottom_bar, now));
     if let Some(drawer_bottom) = drawer_bottom {
         frame.render_widget(Block::new().style(Style::new().bg(CHROME)), drawer_bottom);
     }
-    targets.extend(render_rail(frame, app, rail));
+    targets.extend(render_rail(frame, app, rail, now));
     targets
 }
 
@@ -182,7 +185,87 @@ pub(crate) const fn contains(area: Rect, x: u16, y: u16) -> bool {
         && y < area.y.saturating_add(area.height)
 }
 
-fn render_tabs(frame: &mut Frame<'_>, app: &App, area: Rect) -> Vec<HitTarget> {
+pub(crate) fn attention_is_visible(app: &App, screen: Rect) -> bool {
+    if !app.has_attention() || screen.width <= RAIL_WIDTH {
+        return false;
+    }
+    let drawer_width = if app.drawer_is_visible() {
+        app.drawer_width(screen.width)
+    } else {
+        0
+    };
+    let tab_bar_width = screen
+        .width
+        .saturating_sub(RAIL_WIDTH)
+        .saturating_sub(drawer_width);
+    let available_for_tabs = tab_bar_width.saturating_sub(ACTION_WIDTH);
+    if available_for_tabs == 0 {
+        return false;
+    }
+
+    let tab_width = |index: usize| {
+        Line::from(app.tabs[index].title.as_str())
+            .width()
+            .saturating_add(2)
+            .min(u16::MAX as usize) as u16
+    };
+    let mut first_visible = app.active_tab;
+    let mut occupied = tab_width(first_visible);
+    while first_visible > 0 {
+        let previous_width = tab_width(first_visible - 1);
+        if occupied.saturating_add(previous_width) > available_for_tabs {
+            break;
+        }
+        occupied = occupied.saturating_add(previous_width);
+        first_visible -= 1;
+    }
+
+    let mut used = 0;
+    for (index, tab) in app.tabs.iter().enumerate().skip(first_visible) {
+        let width = tab_width(index);
+        let rendered_width = width.min(available_for_tabs.saturating_sub(used));
+        if rendered_width == 0 {
+            break;
+        }
+        if tab.attention_since().is_some() {
+            return true;
+        }
+        used = used.saturating_add(rendered_width);
+        if rendered_width < width {
+            break;
+        }
+    }
+    false
+}
+
+fn attention_background(base: Color, since: Instant, now: Instant, animated: bool) -> Color {
+    const PERIOD: Duration = Duration::from_millis(1_600);
+    let wave = if animated {
+        let phase = now.saturating_duration_since(since).as_secs_f64() / PERIOD.as_secs_f64();
+        0.5 + 0.5 * (phase * std::f64::consts::TAU).cos()
+    } else {
+        1.0
+    };
+    blend_rgb(base, ATTENTION, 0.45 + 0.55 * wave)
+}
+
+fn blend_rgb(base: Color, target: Color, amount: f64) -> Color {
+    let (Color::Rgb(base_r, base_g, base_b), Color::Rgb(target_r, target_g, target_b)) =
+        (base, target)
+    else {
+        return target;
+    };
+    let blend = |from: u8, to: u8| {
+        (f64::from(from) + (f64::from(to) - f64::from(from)) * amount).round() as u8
+    };
+    Color::Rgb(
+        blend(base_r, target_r),
+        blend(base_g, target_g),
+        blend(base_b, target_b),
+    )
+}
+
+fn render_tabs(frame: &mut Frame<'_>, app: &App, area: Rect, now: Instant) -> Vec<HitTarget> {
     frame.render_widget(Block::new().style(Style::new().bg(CHROME)), area);
     if area.width == 0 {
         return Vec::new();
@@ -218,6 +301,14 @@ fn render_tabs(frame: &mut Frame<'_>, app: &App, area: Rect) -> Vec<HitTarget> {
         let tab_area = Rect::new(x, area.y, width, area.height);
         let selected = index == app.active_tab;
         let dragging = app.dragged_tab_index() == Some(index);
+        let attention = tab.attention_since().map(|since| {
+            attention_background(
+                if selected { ACTIVE } else { CHROME },
+                since,
+                now,
+                app.terminal_focused(),
+            )
+        });
         let style = if dragging {
             Style::new()
                 .fg(CANVAS)
@@ -226,10 +317,10 @@ fn render_tabs(frame: &mut Frame<'_>, app: &App, area: Rect) -> Vec<HitTarget> {
         } else if selected {
             Style::new()
                 .fg(CHROME)
-                .bg(ACTIVE)
+                .bg(attention.unwrap_or(ACTIVE))
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::new().fg(MUTED).bg(CHROME)
+            Style::new().fg(MUTED).bg(attention.unwrap_or(CHROME))
         };
         let line = if app.shortcut_hints_visible() && index < TAB_HINTS.len() {
             let label = tab
@@ -295,7 +386,7 @@ fn render_tabs(frame: &mut Frame<'_>, app: &App, area: Rect) -> Vec<HitTarget> {
     targets
 }
 
-fn render_rail(frame: &mut Frame<'_>, app: &App, area: Rect) -> Vec<HitTarget> {
+fn render_rail(frame: &mut Frame<'_>, app: &App, area: Rect, now: Instant) -> Vec<HitTarget> {
     frame.render_widget(
         Block::new()
             .borders(Borders::LEFT)
@@ -343,7 +434,12 @@ fn render_rail(frame: &mut Frame<'_>, app: &App, area: Rect) -> Vec<HitTarget> {
         } else {
             icon.color
         };
-        render_rail_item(frame, item_area, icon.glyph, foreground, role, dragging);
+        let attention = session
+            .attention_since()
+            .map(|since| attention_background(RAIL, since, now, app.terminal_focused()));
+        render_rail_item(
+            frame, item_area, icon.glyph, foreground, role, dragging, attention,
+        );
         if app.shortcut_hints_visible() && index < RAIL_SHORTCUT_HINTS.len() {
             render_rail_hint(frame, item_area, RAIL_SHORTCUT_HINTS[index]);
         }
@@ -356,7 +452,7 @@ fn render_rail(frame: &mut Frame<'_>, app: &App, area: Rect) -> Vec<HitTarget> {
 
     if y.saturating_add(RAIL_ITEM_HEIGHT) <= area.bottom() {
         let plus_area = Rect::new(area.x, y, area.width, RAIL_ITEM_HEIGHT);
-        render_rail_item(frame, plus_area, "+", ACTIVE, RailRole::Idle, false);
+        render_rail_item(frame, plus_area, "+", ACTIVE, RailRole::Idle, false, None);
         if app.shortcut_hints_visible() {
             render_rail_hint(frame, plus_area, "n");
         }
@@ -394,12 +490,17 @@ fn render_rail_item(
     foreground: Color,
     role: RailRole,
     dragging: bool,
+    attention: Option<Color>,
 ) {
     if area.width == 0 || area.height == 0 {
         return;
     }
 
-    let background = if dragging { DRAG_SURFACE } else { RAIL };
+    let background = if dragging {
+        DRAG_SURFACE
+    } else {
+        attention.unwrap_or(RAIL)
+    };
     frame.render_widget(Block::new().style(Style::new().bg(background)), area);
 
     let content_y = area.y.saturating_add(area.height.saturating_sub(1) / 2);
@@ -497,7 +598,7 @@ mod tests {
         let mut targets = Vec::new();
 
         terminal
-            .draw(|frame| targets = render(frame, &app))
+            .draw(|frame| targets = render(frame, &app, Instant::now()))
             .unwrap();
 
         assert!(targets.contains(&HitTarget::MainPane {
@@ -528,7 +629,7 @@ mod tests {
 
         let rendered = terminal
             .draw(|frame| {
-                render_rail_item(frame, frame.area(), "P", color, RailRole::Idle, false);
+                render_rail_item(frame, frame.area(), "P", color, RailRole::Idle, false, None);
             })
             .unwrap();
         let glyph = &rendered.buffer[(2, 1)];
@@ -559,6 +660,7 @@ mod tests {
                     process_color,
                     RailRole::Main,
                     false,
+                    None,
                 );
                 render_rail_item(
                     frame,
@@ -567,6 +669,7 @@ mod tests {
                     process_color,
                     RailRole::Drawer,
                     false,
+                    None,
                 );
             })
             .unwrap();
@@ -600,7 +703,7 @@ mod tests {
         let mut targets = Vec::new();
 
         let rendered = terminal
-            .draw(|frame| targets = render(frame, &app))
+            .draw(|frame| targets = render(frame, &app, Instant::now()))
             .unwrap();
 
         for (index, expected) in TAB_HINTS.iter().take(2).enumerate() {
@@ -690,7 +793,7 @@ mod tests {
 
         {
             let rendered = terminal
-                .draw(|frame| targets = render(frame, &app))
+                .draw(|frame| targets = render(frame, &app, Instant::now()))
                 .unwrap();
             assert_eq!(
                 rail_item_background(rendered.buffer, &targets, main_session),
@@ -714,7 +817,7 @@ mod tests {
         assert!(app.drawer_is_visible());
         {
             let rendered = terminal
-                .draw(|frame| targets = render(frame, &app))
+                .draw(|frame| targets = render(frame, &app, Instant::now()))
                 .unwrap();
             assert_eq!(
                 rail_item_background(rendered.buffer, &targets, main_session),
@@ -750,7 +853,7 @@ mod tests {
 
         let rendered = terminal
             .draw(|frame| {
-                render_rail_item(frame, frame.area(), "P", TEXT, RailRole::Main, true);
+                render_rail_item(frame, frame.area(), "P", TEXT, RailRole::Main, true, None);
             })
             .unwrap();
         let glyph = &rendered.buffer[(2, 1)];
@@ -764,6 +867,61 @@ mod tests {
     }
 
     #[test]
+    fn attention_breathes_on_the_session_tile_and_tab() {
+        let app = App::new(ViewportSize::new(29, 95), EventSender::disconnected())
+            .expect("spawn shell for attention test");
+        let now = Instant::now();
+        app.active_tab().sessions[0].mark_attention(now);
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut targets = Vec::new();
+
+        let bright = terminal
+            .draw(|frame| targets = render(frame, &app, now))
+            .unwrap();
+        assert_eq!(rail_item_background(bright.buffer, &targets, 0), ATTENTION);
+        let tab = targets
+            .iter()
+            .find_map(|target| match target {
+                HitTarget::Tab { index: 0, area } => Some(*area),
+                _ => None,
+            })
+            .expect("first tab target");
+        assert_eq!(bright.buffer[(tab.x, tab.y)].bg, ATTENTION);
+
+        let dim = terminal
+            .draw(|frame| {
+                targets = render(frame, &app, now + Duration::from_millis(800));
+            })
+            .unwrap();
+        assert_eq!(
+            rail_item_background(dim.buffer, &targets, 0),
+            blend_rgb(RAIL, ATTENTION, 0.45)
+        );
+        assert_ne!(rail_item_background(dim.buffer, &targets, 0), ATTENTION);
+    }
+
+    #[test]
+    fn focus_loss_uses_static_maximum_attention() {
+        let mut app = App::new(ViewportSize::new(29, 95), EventSender::disconnected())
+            .expect("spawn shell for attention test");
+        let now = Instant::now();
+        app.active_tab().sessions[0].mark_attention(now);
+        app.set_terminal_focused(false, now);
+
+        assert_eq!(
+            attention_background(
+                RAIL,
+                now,
+                now + Duration::from_millis(800),
+                app.terminal_focused(),
+            ),
+            ATTENTION
+        );
+        assert!(attention_is_visible(&app, Rect::new(0, 0, 100, 30)));
+    }
+
+    #[test]
     fn rail_has_no_quit_control() {
         let app = App::new(ViewportSize::new(29, 95), EventSender::disconnected())
             .expect("spawn shell for rail test");
@@ -772,7 +930,7 @@ mod tests {
 
         let rendered = terminal
             .draw(|frame| {
-                let _ = render(frame, &app);
+                let _ = render(frame, &app, Instant::now());
             })
             .unwrap();
 

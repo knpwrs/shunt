@@ -5,6 +5,7 @@ mod app;
 mod icons;
 mod input;
 mod nerd_font;
+mod notifications;
 mod process;
 mod runtime;
 mod session;
@@ -29,8 +30,9 @@ use ratatui::{
     DefaultTerminal,
     crossterm::{
         event::{
-            self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyboardEnhancementFlags,
-            PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+            self, DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste,
+            EnableFocusChange, Event, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+            PushKeyboardEnhancementFlags,
         },
         execute,
         terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate},
@@ -40,6 +42,7 @@ use ratatui::{
 use runtime::{AppEvent, EventQueue, EventSender, FRAME_INTERVAL, PresentationScheduler};
 
 const MAINTENANCE_INTERVAL: Duration = Duration::from_millis(250);
+const ATTENTION_FRAME_INTERVAL: Duration = Duration::from_millis(33);
 const EVENT_READER_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 #[cfg(unix)]
@@ -142,6 +145,7 @@ fn run(terminal: &mut DefaultTerminal, shutdown: &AtomicBool) -> io::Result<()> 
     let mut hit_targets = Vec::new();
     let mut scheduler = PresentationScheduler::new(FRAME_INTERVAL);
     let mut next_maintenance = Instant::now();
+    let mut next_attention_frame = None;
 
     while !app.should_quit() && !shutdown.load(Ordering::Relaxed) {
         while let Some(event) = events.try_recv()? {
@@ -154,6 +158,10 @@ fn run(terminal: &mut DefaultTerminal, shutdown: &AtomicBool) -> io::Result<()> 
         let now = Instant::now();
         if app.update_shortcut_hints(now) {
             scheduler.request();
+        }
+        if app.terminal_focused() && next_attention_frame.is_some_and(|deadline| now >= deadline) {
+            scheduler.request();
+            next_attention_frame = None;
         }
         if now >= next_maintenance {
             if refresh_app_state(&mut app) {
@@ -171,10 +179,12 @@ fn run(terminal: &mut DefaultTerminal, shutdown: &AtomicBool) -> io::Result<()> 
             app.begin_visible_render();
             let sync = SyncOutputGuard::begin()?;
             terminal.draw(|frame| {
-                hit_targets = ui::render(frame, &app);
+                hit_targets = ui::render(frame, &app, now);
             })?;
             drop(sync);
-            scheduler.presented(Instant::now());
+            let presented = Instant::now();
+            scheduler.presented(presented);
+            next_attention_frame = next_attention_deadline(&app, screen, presented);
             continue;
         }
 
@@ -182,6 +192,11 @@ fn run(terminal: &mut DefaultTerminal, shutdown: &AtomicBool) -> io::Result<()> 
             .deadline(now)
             .map_or(next_maintenance, |deadline| deadline.min(next_maintenance));
         if let Some(deadline) = app.shortcut_hint_deadline() {
+            wake_at = wake_at.min(deadline);
+        }
+        if app.terminal_focused()
+            && let Some(deadline) = next_attention_frame
+        {
             wake_at = wake_at.min(deadline);
         }
         let timeout = wake_at.saturating_duration_since(Instant::now());
@@ -192,6 +207,11 @@ fn run(terminal: &mut DefaultTerminal, shutdown: &AtomicBool) -> io::Result<()> 
 
     drop(event_reader);
     Ok(())
+}
+
+fn next_attention_deadline(app: &App, screen: Rect, presented: Instant) -> Option<Instant> {
+    (app.terminal_focused() && ui::attention_is_visible(app, screen))
+        .then_some(presented + ATTENTION_FRAME_INTERVAL)
 }
 
 fn handle_event(
@@ -243,15 +263,25 @@ fn handle_event(
                 *screen = Rect::new(0, 0, columns, rows);
                 scheduler.request();
             }
-            Event::FocusGained => scheduler.request(),
+            Event::FocusGained => {
+                if app.set_terminal_focused(true, Instant::now()) {
+                    scheduler.request();
+                }
+            }
             Event::FocusLost => {
-                if app.clear_shortcut_hints() {
+                let changed = app.set_terminal_focused(false, Instant::now());
+                if changed || app.clear_shortcut_hints() {
                     scheduler.request();
                 }
             }
         },
         AppEvent::PtyDirty(session) => {
             if app.is_visible_session(session) {
+                scheduler.request();
+            }
+        }
+        AppEvent::AttentionRequested(session) => {
+            if app.handle_attention_requested(session, Instant::now()) {
                 scheduler.request();
             }
         }
@@ -294,6 +324,7 @@ fn disable_mouse_capture() -> io::Result<()> {
 
 fn enable_terminal_features() -> io::Result<()> {
     enable_mouse_capture()?;
+    execute!(io::stdout(), EnableFocusChange)?;
     execute!(io::stdout(), EnableBracketedPaste)?;
     execute!(
         io::stdout(),
@@ -308,9 +339,13 @@ fn enable_terminal_features() -> io::Result<()> {
 
 fn disable_terminal_features() -> io::Result<()> {
     let keyboard_result = execute!(io::stdout(), PopKeyboardEnhancementFlags);
+    let focus_result = execute!(io::stdout(), DisableFocusChange);
     let paste_result = execute!(io::stdout(), DisableBracketedPaste);
     let mouse_result = disable_mouse_capture();
-    keyboard_result.and(paste_result).and(mouse_result)
+    keyboard_result
+        .and(focus_result)
+        .and(paste_result)
+        .and(mouse_result)
 }
 
 fn install_panic_hook() {
@@ -411,5 +446,26 @@ mod tests {
         assert_eq!(app.tabs.len(), 2);
         assert_eq!(app.active_tab, 1);
         assert_eq!(app.active_tab().sessions.len(), 1);
+    }
+    #[test]
+    fn attention_frames_run_only_while_visible_and_focused() {
+        let mut app = App::new(
+            session::ViewportSize::new(29, 95),
+            EventSender::disconnected(),
+        )
+        .expect("spawn initial shell");
+        let now = Instant::now();
+        let screen = Rect::new(0, 0, 100, 30);
+        app.active_tab().sessions[0].mark_attention(now);
+
+        assert_eq!(
+            next_attention_deadline(&app, screen, now),
+            Some(now + ATTENTION_FRAME_INTERVAL)
+        );
+        app.set_terminal_focused(false, now);
+        assert_eq!(next_attention_deadline(&app, screen, now), None);
+        app.active_tab().sessions[0].clear_attention();
+        app.set_terminal_focused(true, now);
+        assert_eq!(next_attention_deadline(&app, screen, now), None);
     }
 }

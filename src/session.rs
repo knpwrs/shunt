@@ -6,15 +6,16 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::{
     icons::{self, ProcessIcon},
+    notifications::{Decoder, NotificationEvent, Occasion, Occasions},
     runtime::EventSender,
 };
 use parking_lot::RwLock;
@@ -52,6 +53,32 @@ impl DirtySignal {
 
     fn begin_render(&self) {
         self.dirty.store(false, Ordering::Release);
+    }
+}
+
+struct AttentionSignal {
+    session: SessionId,
+    pending: AtomicU8,
+    events: EventSender,
+}
+
+impl AttentionSignal {
+    fn new(session: SessionId, events: EventSender) -> Self {
+        Self {
+            session,
+            pending: AtomicU8::new(0),
+            events,
+        }
+    }
+
+    fn mark(&self, occasion: Occasion) {
+        if self.pending.fetch_or(occasion.mask(), Ordering::AcqRel) == 0 {
+            self.events.attention_requested(self.session);
+        }
+    }
+
+    fn take(&self) -> Occasions {
+        Occasions::from_mask(self.pending.swap(0, Ordering::AcqRel))
     }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -106,8 +133,16 @@ impl vt100::Callbacks for TerminalCallbacks {
         params: &[&[u16]],
         action: char,
     ) {
-        if intermediate1.is_some() || intermediate2.is_some() || action != 'n' || params.len() != 1
-        {
+        if intermediate1.is_some() || intermediate2.is_some() {
+            return;
+        }
+
+        if action == 'c' && matches!(params, [] | [[]] | [[0]]) {
+            self.reply(b"\x1b[?1;2c".to_vec());
+            return;
+        }
+
+        if action != 'n' || params.len() != 1 {
             return;
         }
 
@@ -146,6 +181,8 @@ pub(crate) struct Session {
     exited: Arc<AtomicBool>,
     unusable: Arc<AtomicBool>,
     dirty: Arc<DirtySignal>,
+    attention: Arc<AttentionSignal>,
+    attention_since: Cell<Option<Instant>>,
     size: Cell<ViewportSize>,
 }
 
@@ -181,6 +218,7 @@ impl Session {
         let exited = Arc::new(AtomicBool::new(false));
         let unusable = Arc::new(AtomicBool::new(false));
         let dirty = Arc::new(DirtySignal::new(id, events.clone()));
+        let attention = Arc::new(AttentionSignal::new(id, events.clone()));
         let (input_sender, input_receiver) = mpsc::sync_channel::<Vec<u8>>(WRITE_QUEUE_CAPACITY);
         let (reply_sender, reply_receiver) = mpsc::sync_channel::<Vec<u8>>(WRITE_QUEUE_CAPACITY);
         let parser = Arc::new(RwLock::new(vt100::Parser::new_with_callbacks(
@@ -188,7 +226,7 @@ impl Session {
             size.cols,
             0,
             TerminalCallbacks {
-                sender: reply_sender,
+                sender: reply_sender.clone(),
                 unusable: Arc::clone(&unusable),
             },
         )));
@@ -205,9 +243,12 @@ impl Session {
         let parser_for_reader = Arc::clone(&parser);
         let unusable_after_read = Arc::clone(&unusable);
         let dirty_after_read = Arc::clone(&dirty);
+        let attention_after_read = Arc::clone(&attention);
+        let reply_after_read = reply_sender;
         let events_after_read = events.clone();
         thread::spawn(move || {
             let mut bytes = [0_u8; 8192];
+            let mut decoder = Decoder::new();
             loop {
                 match reader.read(&mut bytes) {
                     Ok(0) => {
@@ -216,8 +257,30 @@ impl Session {
                         break;
                     }
                     Ok(count) => {
-                        parser_for_reader.write().process(&bytes[..count]);
-                        dirty_after_read.mark();
+                        let mut produced_terminal_output = false;
+                        let mut parser = parser_for_reader.write();
+                        decoder.process(
+                            &bytes[..count],
+                            |output| {
+                                produced_terminal_output |= !output.is_empty();
+                                parser.process(output);
+                            },
+                            |event| match event {
+                                NotificationEvent::Attention(occasion) => {
+                                    attention_after_read.mark(occasion);
+                                }
+                                NotificationEvent::Reply(reply) => {
+                                    if reply_after_read.try_send(reply).is_err() {
+                                        unusable_after_read.store(true, Ordering::Release);
+                                        events_after_read.process_changed();
+                                    }
+                                }
+                            },
+                        );
+                        drop(parser);
+                        if produced_terminal_output {
+                            dirty_after_read.mark();
+                        }
                     }
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                     Err(_) => {
@@ -259,6 +322,8 @@ impl Session {
             exited,
             unusable,
             dirty,
+            attention,
+            attention_since: Cell::new(None),
             size: Cell::new(size),
         })
     }
@@ -314,6 +379,28 @@ impl Session {
         self.id
     }
 
+    pub(crate) fn take_pending_attention(&self) -> Occasions {
+        self.attention.take()
+    }
+
+    pub(crate) fn mark_attention(&self, now: Instant) {
+        self.attention_since.set(Some(now));
+    }
+
+    pub(crate) fn clear_attention(&self) -> bool {
+        self.attention_since.replace(None).is_some()
+    }
+
+    pub(crate) fn restart_attention_animation(&self, now: Instant) {
+        if self.attention_since.get().is_some() {
+            self.attention_since.set(Some(now));
+        }
+    }
+
+    pub(crate) fn attention_since(&self) -> Option<Instant> {
+        self.attention_since.get()
+    }
+
     pub(crate) fn begin_render(&self) {
         self.dirty.begin_render();
     }
@@ -350,6 +437,11 @@ impl Session {
     #[cfg(not(unix))]
     pub(crate) const fn root_process_id(&self) -> Option<u32> {
         self.root_process_id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn request_attention(&self, occasion: Occasion) {
+        self.attention.mark(occasion);
     }
 
     #[cfg(test)]
@@ -510,7 +602,7 @@ mod tests {
 
     #[test]
     fn terminal_status_queries_receive_protocol_responses() {
-        let (sender, receiver) = mpsc::sync_channel(2);
+        let (sender, receiver) = mpsc::sync_channel(3);
         let unusable = Arc::new(AtomicBool::new(false));
         let mut parser = vt100::Parser::new_with_callbacks(
             24,
@@ -522,10 +614,11 @@ mod tests {
             },
         );
 
-        parser.process(b"hello\x1b[5n\x1b[6n");
+        parser.process(b"hello\x1b[5n\x1b[6n\x1b[c");
 
         assert_eq!(receiver.recv().unwrap(), b"\x1b[0n");
         assert_eq!(receiver.recv().unwrap(), b"\x1b[1;6R");
+        assert_eq!(receiver.recv().unwrap(), b"\x1b[?1;2c");
         assert!(!unusable.load(Ordering::Acquire));
     }
 
@@ -603,5 +696,34 @@ mod tests {
         write_messages(&mut output, input_receiver, reply_receiver).unwrap();
 
         assert!(output.is_empty());
+    }
+    #[test]
+    fn real_pty_osc_notification_requests_attention() {
+        let (mut queue, events) = EventQueue::new();
+        let id = SessionId::new(91);
+        let session =
+            Session::spawn(id, ViewportSize::new(10, 40), events).expect("spawn test shell");
+        session
+            .write(b"printf '\\033]9;REAL_PTY\\007'\r".to_vec())
+            .expect("write notification command");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut received = false;
+        while Instant::now() < deadline {
+            let timeout = deadline.saturating_duration_since(Instant::now());
+            let Some(event) = queue.recv_timeout(timeout).expect("receive PTY event") else {
+                break;
+            };
+            if matches!(event, AppEvent::AttentionRequested(session_id) if session_id == id) {
+                received = true;
+                break;
+            }
+        }
+
+        assert!(
+            received,
+            "notification did not reach the application event queue"
+        );
+        assert!(session.take_pending_attention().contains(Occasion::Always));
     }
 }
