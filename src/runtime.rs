@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ratatui::crossterm::event::{Event, MouseButton, MouseEventKind};
+use ratatui::crossterm::event::{Event, KeyEvent, MouseButton, MouseEventKind};
 
 use crate::{
     protocol::{ClientCapabilities, ClientViewport, ServerMessage},
@@ -19,6 +19,8 @@ pub(crate) enum AppEvent {
     /// A terminal event forwarded by the attached client. The server decides what it means, so
     /// keybindings stay next to the code that renders their effect.
     Input(Event),
+    /// The key the client saw after its prefix, for the server's prefix table.
+    PrefixKey(KeyEvent),
     ClientAttached {
         viewport: ClientViewport,
         capabilities: ClientCapabilities,
@@ -36,6 +38,10 @@ pub(crate) struct EventSender(Sender<AppEvent>);
 impl EventSender {
     pub(crate) fn input(&self, event: Event) -> bool {
         self.0.send(AppEvent::Input(event)).is_ok()
+    }
+
+    pub(crate) fn prefix_key(&self, key: KeyEvent) -> bool {
+        self.0.send(AppEvent::PrefixKey(key)).is_ok()
     }
 
     pub(crate) fn client_attached(

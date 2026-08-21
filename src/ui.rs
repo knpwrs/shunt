@@ -21,6 +21,7 @@ const ACTION_WIDTH: u16 = 3;
 const ROLE_BORDER_GLYPH: &str = "┃";
 const IDLE_BORDER_GLYPH: &str = "│";
 const TAB_HINTS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
+const RENAME_CARET_GLYPH: &str = "▏";
 
 const CANVAS: Color = Color::Rgb(10, 12, 16);
 const CHROME: Color = Color::Rgb(20, 24, 31);
@@ -328,10 +329,17 @@ fn render_tabs(frame: &mut Frame<'_>, app: &App, area: Rect, now: Instant) -> Ve
     }
 
     let available_for_tabs = area.width.saturating_sub(ACTION_WIDTH);
+    let renaming = app.renaming_tab();
     let tab_width = |index: usize| {
-        Line::from(app.tabs[index].title.as_str())
+        // A rename is edited inside the tab, so the tab has to grow and shrink with the text. The
+        // extra column past the padding is the caret.
+        let (text, padding) = match renaming {
+            Some((tab, buffer)) if tab == index => (buffer, 3),
+            _ => (app.tabs[index].title.as_str(), 2),
+        };
+        Line::from(text)
             .width()
-            .saturating_add(2)
+            .saturating_add(padding)
             .min(u16::MAX as usize) as u16
     };
     let mut first_visible = app.active_tab;
@@ -365,7 +373,13 @@ fn render_tabs(frame: &mut Frame<'_>, app: &App, area: Rect, now: Instant) -> Ve
                 app.terminal_focused(),
             )
         });
-        let style = if dragging {
+        let editing = matches!(renaming, Some((tab, _)) if tab == index);
+        let style = if editing {
+            Style::new()
+                .fg(TEXT)
+                .bg(DRAG_SURFACE)
+                .add_modifier(Modifier::BOLD)
+        } else if dragging {
             Style::new()
                 .fg(CANVAS)
                 .bg(DRAG)
@@ -378,7 +392,17 @@ fn render_tabs(frame: &mut Frame<'_>, app: &App, area: Rect, now: Instant) -> Ve
         } else {
             Style::new().fg(MUTED).bg(attention.unwrap_or(CHROME))
         };
-        let line = if app.shortcut_hints_visible() && index < TAB_HINTS.len() {
+        let line = if let Some((_, buffer)) = renaming.filter(|(tab, _)| *tab == index) {
+            Line::from(vec![
+                Span::raw(" "),
+                Span::raw(buffer),
+                Span::styled(
+                    RENAME_CARET_GLYPH,
+                    Style::new().fg(DRAG).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(" "),
+            ])
+        } else if app.shortcut_hints_visible() && index < TAB_HINTS.len() {
             let label = tab
                 .title
                 .split_once(' ')
@@ -653,7 +677,11 @@ fn paint_rail_border(
 mod tests {
     use super::*;
     use crate::runtime::EventSender;
-    use ratatui::{Terminal, backend::TestBackend};
+    use ratatui::{
+        Terminal,
+        backend::TestBackend,
+        crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    };
 
     #[test]
     fn viewport_reserves_bottom_bar_and_closed_right_rail() {
@@ -846,6 +874,69 @@ mod tests {
         }
         assert_eq!(main_glyph.bg, RAIL);
         assert_eq!(drawer_glyph.bg, RAIL);
+    }
+
+    /// The rename is edited in place inside the tab, so the tab bar has to show the buffer, mark a
+    /// caret, and grow the tab to fit what is typed.
+    #[test]
+    fn a_rename_is_edited_inside_the_tab_itself() {
+        let mut app = App::new(ViewportSize::new(29, 95), EventSender::disconnected())
+            .expect("spawn first tab");
+        app.add_tab(ViewportSize::new(29, 95))
+            .expect("spawn second tab");
+        let untouched = app.tabs[0].title.clone();
+        app.begin_tab_rename();
+        for key in [KeyCode::Char('h'), KeyCode::Char('i')] {
+            app.handle_shortcut_key(
+                KeyEvent::new_with_kind(key, KeyModifiers::NONE, KeyEventKind::Press),
+                Instant::now(),
+            );
+        }
+        let (_, buffer) = app.renaming_tab().expect("renaming");
+        let expected = buffer.to_owned();
+        let mut targets = Vec::new();
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+
+        let rendered = terminal
+            .draw(|frame| {
+                targets = render(frame, &app, &AgentIcons::disabled(), Instant::now()).hit_targets
+            })
+            .unwrap();
+
+        let area = targets
+            .iter()
+            .find_map(|target| match target {
+                HitTarget::Tab { index: 1, area } => Some(*area),
+                _ => None,
+            })
+            .expect("the renamed tab must still be clickable");
+        let row: String = (area.x..area.right())
+            .map(|x| rendered.buffer[(x, area.y)].symbol())
+            .collect();
+
+        assert!(
+            row.contains(&expected),
+            "the tab must show the typed text, got {row:?}"
+        );
+        assert!(
+            row.contains(RENAME_CARET_GLYPH),
+            "the tab must show a caret, got {row:?}"
+        );
+        // Buffer, one space either side, and the caret.
+        assert_eq!(area.width as usize, expected.chars().count() + 3);
+
+        let first = targets
+            .iter()
+            .find_map(|target| match target {
+                HitTarget::Tab { index: 0, area } => Some(*area),
+                _ => None,
+            })
+            .expect("the other tab is still drawn");
+        let first_row: String = (first.x..first.right())
+            .map(|x| rendered.buffer[(x, first.y)].symbol())
+            .collect();
+        assert!(first_row.contains(untouched.as_str()));
+        assert!(!first_row.contains(RENAME_CARET_GLYPH));
     }
 
     #[test]

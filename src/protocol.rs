@@ -1,13 +1,13 @@
 use std::io::{self, Read, Write};
 
 use bincode::config::{Configuration, Limit};
-use ratatui::crossterm::event::Event;
+use ratatui::crossterm::event::{Event, KeyEvent};
 use serde::{Serialize, de::DeserializeOwned};
 
 // Bumped only when the wire format changes, never for ordinary releases. The socket directory
 // carries this number, so a client can only reach a server it is able to speak to, and rebuilding
 // Shunt keeps working against a running server for as long as the messages below hold still.
-pub(crate) const CONTRACT_VERSION: u32 = 1;
+pub(crate) const CONTRACT_VERSION: u32 = 2;
 
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
@@ -41,6 +41,9 @@ pub(crate) enum ClientMessage {
     /// Terminal events forwarded verbatim. Keys, mouse, paste, resize, and focus all ride here, and
     /// the server decides what they mean so keybindings stay with the code that renders them.
     Input(Event),
+    /// The key pressed after the client's prefix. The client resolves only the commands it must own
+    /// to stay escapable, and hands the rest here so the prefix table lives beside the render code.
+    PrefixKey(KeyEvent),
     Detach,
     Shutdown,
 }

@@ -17,7 +17,7 @@ use ratatui::{
     buffer::Cell,
     crossterm::{
         cursor::SetCursorStyle,
-        event::Event,
+        event::{Event, KeyCode, KeyEvent, KeyEventKind},
         execute,
         terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate},
     },
@@ -205,7 +205,7 @@ fn serve_connection(stream: Stream, events: EventSender, shutdown: &Arc<AtomicBo
             shutdown.store(true, Ordering::Relaxed);
             let _ = write_message(&mut reader, &ServerMessage::ServerExiting);
         }
-        ClientMessage::Input(_) | ClientMessage::Detach => {}
+        ClientMessage::Input(_) | ClientMessage::PrefixKey(_) | ClientMessage::Detach => {}
     }
 }
 
@@ -260,6 +260,11 @@ fn attach(
         match read_message::<ClientMessage>(&mut &*stream) {
             Ok(ClientMessage::Input(event)) => {
                 if !events.input(event) {
+                    break;
+                }
+            }
+            Ok(ClientMessage::PrefixKey(key)) => {
+                if !events.prefix_key(key) {
                     break;
                 }
             }
@@ -440,6 +445,11 @@ fn handle_event(
             };
             handle_input(event, app, attached, scheduler)?;
         }
+        AppEvent::PrefixKey(key) => {
+            if client.is_some() && handle_prefix_key(key, app) {
+                scheduler.request();
+            }
+        }
         AppEvent::PtyDirty(session) => {
             if app.is_visible_session(session) {
                 scheduler.request();
@@ -457,6 +467,20 @@ fn handle_event(
         }
     }
     Ok(())
+}
+
+/// The server's half of the prefix table. The client keeps only the commands that must work when
+/// the server does not, so everything else is decided here, next to the code that draws the result.
+/// An unrecognised command is dropped rather than passed to the shell, as tmux does.
+fn handle_prefix_key(key: KeyEvent, app: &mut App) -> bool {
+    if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+        return false;
+    }
+    match key.code {
+        // `,` renames the current tab, the same key tmux uses for rename-window.
+        KeyCode::Char(',') => app.begin_tab_rename(),
+        _ => false,
+    }
 }
 
 fn handle_input(
@@ -563,7 +587,7 @@ fn termination_flag() -> io::Result<Arc<AtomicBool>> {
 mod tests {
     use super::*;
     use crate::session::ViewportSize;
-    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+    use ratatui::crossterm::event::KeyModifiers;
 
     fn test_client() -> (AttachedClient, mpsc::Receiver<ServerMessage>) {
         let (output, pending) = mpsc::sync_channel(OUTPUT_QUEUE_CAPACITY);
@@ -602,6 +626,56 @@ mod tests {
 
     // A terminal that reports no area at all must not be able to take the server, and every shell
     // running under it, down with a panic.
+    #[test]
+    fn the_prefix_comma_opens_a_tab_rename() {
+        let mut app = App::new(ViewportSize::new(29, 95), EventSender::disconnected())
+            .expect("spawn initial shell");
+
+        let changed = handle_prefix_key(
+            KeyEvent::new_with_kind(KeyCode::Char(','), KeyModifiers::NONE, KeyEventKind::Press),
+            &mut app,
+        );
+
+        assert!(changed);
+        assert!(app.renaming_tab().is_some());
+    }
+
+    #[test]
+    fn an_unknown_prefix_command_changes_nothing() {
+        let mut app = App::new(ViewportSize::new(29, 95), EventSender::disconnected())
+            .expect("spawn initial shell");
+
+        for code in [KeyCode::Char('q'), KeyCode::F(4), KeyCode::Esc] {
+            assert!(
+                !handle_prefix_key(
+                    KeyEvent::new_with_kind(code, KeyModifiers::NONE, KeyEventKind::Press),
+                    &mut app
+                ),
+                "{code:?}"
+            );
+        }
+        assert!(app.renaming_tab().is_none());
+    }
+
+    // A release arriving after the command was already acted on must not fire it a second time.
+    #[test]
+    fn only_a_press_runs_a_prefix_command() {
+        let mut app = App::new(ViewportSize::new(29, 95), EventSender::disconnected())
+            .expect("spawn initial shell");
+
+        let changed = handle_prefix_key(
+            KeyEvent::new_with_kind(
+                KeyCode::Char(','),
+                KeyModifiers::NONE,
+                KeyEventKind::Release,
+            ),
+            &mut app,
+        );
+
+        assert!(!changed);
+        assert!(app.renaming_tab().is_none());
+    }
+
     #[test]
     fn an_empty_viewport_renders_nothing_instead_of_panicking() {
         let (output, pending) = mpsc::sync_channel(OUTPUT_QUEUE_CAPACITY);

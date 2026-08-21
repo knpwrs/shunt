@@ -51,6 +51,8 @@ enum Dispatch {
     Forward,
     /// Send the prefix itself through to the shell, for `Ctrl-G Ctrl-G`.
     SendPrefix,
+    /// Hand the key to the server's prefix table.
+    SendPrefixKey,
     /// Leave the session with its shells running.
     Detach,
     /// Consume the event without telling anybody.
@@ -67,8 +69,8 @@ fn is_prefix(key: &KeyEvent) -> bool {
 }
 
 /// Resolves one event against the prefix, returning what to do and whether a prefix is still
-/// pending afterwards. An unrecognised prefix command is dropped rather than passed to the shell,
-/// which is what tmux does and keeps a mistyped command from reaching a program underneath.
+/// pending afterwards. Only the commands that have to survive an unresponsive server are decided
+/// here; every other prefix key goes to the server, which owns the rest of the table.
 fn classify(event: &Event, pending: bool) -> (Dispatch, bool) {
     let Event::Key(key) = event else {
         return (Dispatch::Forward, pending);
@@ -80,12 +82,17 @@ fn classify(event: &Event, pending: bool) -> (Dispatch, bool) {
             // Hold the prefix across the release of the key that opened it.
             return (Dispatch::Swallow, true);
         }
+        // Holding a modifier after the prefix must not spend it: the enhancement flags report
+        // modifier keys as events of their own.
+        if matches!(key.code, KeyCode::Modifier(_)) {
+            return (Dispatch::Swallow, true);
+        }
         if is_prefix(key) {
             return (Dispatch::SendPrefix, false);
         }
         return match key.code {
             KeyCode::Char('d' | 'D') => (Dispatch::Detach, false),
-            _ => (Dispatch::Swallow, false),
+            _ => (Dispatch::SendPrefixKey, false),
         };
     }
 
@@ -195,10 +202,15 @@ fn forward_input(stream: &Stream, finished: &AtomicBool) -> io::Result<()> {
                 let _ = write_message(&mut &*stream, &ClientMessage::Detach);
                 return Ok(());
             }
-            Dispatch::SendPrefix => prefix_event(),
-            Dispatch::Forward => event,
+            Dispatch::SendPrefixKey => match event {
+                Event::Key(key) => ClientMessage::PrefixKey(key),
+                // `classify` only asks for this on a key event.
+                other => ClientMessage::Input(other),
+            },
+            Dispatch::SendPrefix => ClientMessage::Input(prefix_event()),
+            Dispatch::Forward => ClientMessage::Input(event),
         };
-        if write_message(&mut &*stream, &ClientMessage::Input(outgoing)).is_err() {
+        if write_message(&mut &*stream, &outgoing).is_err() {
             break;
         }
     }
@@ -402,12 +414,29 @@ mod tests {
         assert_eq!(crate::input::encode_key(key, false), Some(vec![0x07]));
     }
 
+    // Everything the client does not own itself is the server's to interpret, so that adding a
+    // prefix command needs no change here.
     #[test]
-    fn an_unknown_prefix_command_reaches_neither_server_nor_shell() {
-        let (dispatch, pending) = classify(&press(KeyCode::Char('q'), KeyModifiers::NONE), true);
+    fn an_unowned_prefix_command_goes_to_the_server() {
+        for code in [KeyCode::Char(','), KeyCode::Char('q'), KeyCode::F(1)] {
+            let (dispatch, pending) = classify(&press(code, KeyModifiers::NONE), true);
+            assert_eq!(dispatch, Dispatch::SendPrefixKey, "{code:?}");
+            assert!(!pending);
+        }
+    }
+
+    // Reaching for Option after the prefix must not spend the prefix on the modifier itself.
+    #[test]
+    fn a_modifier_press_does_not_spend_the_prefix() {
+        let event = press(
+            KeyCode::Modifier(ratatui::crossterm::event::ModifierKeyCode::LeftAlt),
+            KeyModifiers::ALT,
+        );
+
+        let (dispatch, pending) = classify(&event, true);
 
         assert_eq!(dispatch, Dispatch::Swallow);
-        assert!(!pending);
+        assert!(pending, "the prefix must still be armed");
     }
 
     #[test]

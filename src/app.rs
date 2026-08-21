@@ -48,6 +48,14 @@ enum PaneFocus {
     Drawer,
 }
 
+/// A tab rename in progress. While one is open every key belongs to it rather than to the focused
+/// shell, so it has to be checked before any other shortcut.
+#[derive(Clone, Debug)]
+struct TabRename {
+    tab: usize,
+    buffer: String,
+}
+
 pub(crate) struct Tab {
     pub(crate) title: String,
     pub(crate) sessions: Vec<Session>,
@@ -317,6 +325,7 @@ pub(crate) struct App {
     last_rail_click: Option<RailClick>,
     shortcut_hints: ShortcutHints,
     terminal_focused: bool,
+    rename: Option<TabRename>,
 }
 
 impl App {
@@ -333,6 +342,7 @@ impl App {
             last_rail_click: None,
             shortcut_hints: ShortcutHints::default(),
             terminal_focused: true,
+            rename: None,
         };
         app.add_tab(size)?;
         Ok(app)
@@ -411,6 +421,11 @@ impl App {
     }
 
     pub(crate) fn handle_shortcut_key(&mut self, key: KeyEvent, now: Instant) -> ShortcutAction {
+        // A rename owns the keyboard outright, so it is resolved before the hint tracking and
+        // before anything can be forwarded to a shell.
+        if self.rename.is_some() {
+            return self.handle_rename_key(key);
+        }
         if let Some(action) = self.shortcut_hints.handle_option_key(key, now) {
             return action;
         }
@@ -510,6 +525,95 @@ impl App {
             ShortcutAction::Redraw
         } else {
             ShortcutAction::Consumed
+        }
+    }
+
+    /// Opens a rename on the active tab, seeded with its current title.
+    pub(crate) fn begin_tab_rename(&mut self) -> bool {
+        if self.rename.is_some() || self.tabs.is_empty() {
+            return false;
+        }
+        // Holding Option and then renaming would leave the hints painted over the editor.
+        self.shortcut_hints.clear();
+        self.rename = Some(TabRename {
+            tab: self.active_tab,
+            buffer: self.tabs[self.active_tab].title.clone(),
+        });
+        true
+    }
+
+    /// The tab being renamed and the text typed so far, for the tab bar to draw.
+    pub(crate) fn renaming_tab(&self) -> Option<(usize, &str)> {
+        self.rename
+            .as_ref()
+            .map(|rename| (rename.tab, rename.buffer.as_str()))
+    }
+
+    pub(crate) fn cancel_tab_rename(&mut self) -> bool {
+        self.rename.take().is_some()
+    }
+
+    fn commit_tab_rename(&mut self) -> bool {
+        let Some(rename) = self.rename.take() else {
+            return false;
+        };
+        let title = rename.buffer.trim();
+        // An empty name would leave a tab with nothing to click on, so it keeps the old one.
+        if title.is_empty() {
+            return true;
+        }
+        if let Some(tab) = self.tabs.get_mut(rename.tab) {
+            tab.title = title.to_owned();
+        }
+        true
+    }
+
+    /// Every key is consumed while a rename is open; none may reach the focused shell.
+    fn handle_rename_key(&mut self, key: KeyEvent) -> ShortcutAction {
+        if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+            return ShortcutAction::Consumed;
+        }
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => {
+                self.cancel_tab_rename();
+                ShortcutAction::Redraw
+            }
+            KeyCode::Enter => {
+                self.commit_tab_rename();
+                ShortcutAction::Redraw
+            }
+            KeyCode::Backspace => {
+                let Some(rename) = self.rename.as_mut() else {
+                    return ShortcutAction::Consumed;
+                };
+                if rename.buffer.pop().is_some() {
+                    ShortcutAction::Redraw
+                } else {
+                    ShortcutAction::Consumed
+                }
+            }
+            // Ctrl-U clears the line, as it does at a shell prompt, which is the quickest way to
+            // replace a seeded default rather than back over it.
+            KeyCode::Char('u') if control => {
+                let Some(rename) = self.rename.as_mut() else {
+                    return ShortcutAction::Consumed;
+                };
+                if rename.buffer.is_empty() {
+                    ShortcutAction::Consumed
+                } else {
+                    rename.buffer.clear();
+                    ShortcutAction::Redraw
+                }
+            }
+            KeyCode::Char(character) if !control && !key.modifiers.contains(KeyModifiers::ALT) => {
+                let Some(rename) = self.rename.as_mut() else {
+                    return ShortcutAction::Consumed;
+                };
+                rename.buffer.push(character);
+                ShortcutAction::Redraw
+            }
+            _ => ShortcutAction::Consumed,
         }
     }
 
@@ -1188,6 +1292,159 @@ mod tests {
             ),
             ShortcutAction::NewTab
         );
+    }
+
+    fn test_app() -> App {
+        App::new(MAIN_SIZE, EventSender::disconnected()).expect("spawn initial shell")
+    }
+
+    fn press(code: KeyCode) -> KeyEvent {
+        KeyEvent::new_with_kind(code, KeyModifiers::NONE, KeyEventKind::Press)
+    }
+
+    fn clear_buffer(app: &mut App) {
+        app.handle_shortcut_key(
+            KeyEvent::new_with_kind(
+                KeyCode::Char('u'),
+                KeyModifiers::CONTROL,
+                KeyEventKind::Press,
+            ),
+            Instant::now(),
+        );
+    }
+
+    fn typed(app: &mut App, text: &str) {
+        for character in text.chars() {
+            app.handle_shortcut_key(press(KeyCode::Char(character)), Instant::now());
+        }
+    }
+
+    #[test]
+    fn a_rename_is_seeded_with_the_current_title() {
+        let mut app = test_app();
+        let original = app.active_tab().title.clone();
+
+        assert!(app.begin_tab_rename());
+
+        assert_eq!(app.renaming_tab(), Some((0, original.as_str())));
+    }
+
+    #[test]
+    fn a_second_rename_does_not_restart_the_first() {
+        let mut app = test_app();
+        app.begin_tab_rename();
+        typed(&mut app, "x");
+
+        assert!(!app.begin_tab_rename());
+
+        let (_, buffer) = app.renaming_tab().expect("still renaming");
+        assert!(buffer.ends_with('x'), "the typed text must survive");
+    }
+
+    #[test]
+    fn enter_commits_the_typed_title() {
+        let mut app = test_app();
+        app.begin_tab_rename();
+        clear_buffer(&mut app);
+        typed(&mut app, "build");
+
+        let action = app.handle_shortcut_key(press(KeyCode::Enter), Instant::now());
+
+        assert_eq!(action, ShortcutAction::Redraw);
+        assert_eq!(app.active_tab().title, "build");
+        assert_eq!(app.renaming_tab(), None);
+    }
+
+    #[test]
+    fn escape_cancels_without_changing_the_title() {
+        let mut app = test_app();
+        let original = app.active_tab().title.clone();
+        app.begin_tab_rename();
+        typed(&mut app, "throwaway");
+
+        let action = app.handle_shortcut_key(press(KeyCode::Esc), Instant::now());
+
+        assert_eq!(action, ShortcutAction::Redraw);
+        assert_eq!(app.active_tab().title, original);
+        assert_eq!(app.renaming_tab(), None);
+    }
+
+    #[test]
+    fn backspace_edits_and_ctrl_u_clears() {
+        let mut app = test_app();
+        app.begin_tab_rename();
+        clear_buffer(&mut app);
+        typed(&mut app, "abc");
+        app.handle_shortcut_key(press(KeyCode::Backspace), Instant::now());
+
+        assert_eq!(app.renaming_tab(), Some((0, "ab")));
+
+        clear_buffer(&mut app);
+
+        assert_eq!(app.renaming_tab(), Some((0, "")));
+        // Backspacing an empty buffer is a no-op rather than a redraw.
+        assert_eq!(
+            app.handle_shortcut_key(press(KeyCode::Backspace), Instant::now()),
+            ShortcutAction::Consumed
+        );
+    }
+
+    #[test]
+    fn committing_an_empty_name_keeps_the_old_title() {
+        let mut app = test_app();
+        let original = app.active_tab().title.clone();
+        app.begin_tab_rename();
+        clear_buffer(&mut app);
+
+        app.handle_shortcut_key(press(KeyCode::Enter), Instant::now());
+
+        assert_eq!(app.active_tab().title, original);
+    }
+
+    // The whole point of the mode: nothing may reach the shell, and no other shortcut may fire.
+    #[test]
+    fn a_rename_swallows_every_key_including_shortcuts() {
+        let mut app = test_app();
+        app.begin_tab_rename();
+        let tabs_before = app.tabs.len();
+        let sessions_before = app.active_tab().sessions.len();
+
+        for key in [
+            KeyEvent::new_with_kind(
+                KeyCode::Char('N'),
+                KeyModifiers::ALT | KeyModifiers::SHIFT,
+                KeyEventKind::Press,
+            ),
+            KeyEvent::new_with_kind(KeyCode::Char('n'), KeyModifiers::ALT, KeyEventKind::Press),
+            KeyEvent::new_with_kind(KeyCode::Char('t'), KeyModifiers::ALT, KeyEventKind::Press),
+            press(KeyCode::Char('q')),
+        ] {
+            let action = app.handle_shortcut_key(key, Instant::now());
+            assert_ne!(action, ShortcutAction::Forward, "{key:?} reached the shell");
+            assert_ne!(action, ShortcutAction::NewTab, "{key:?} created a tab");
+            assert_ne!(
+                action,
+                ShortcutAction::NewSession,
+                "{key:?} created a shell"
+            );
+        }
+
+        assert_eq!(app.tabs.len(), tabs_before);
+        assert_eq!(app.active_tab().sessions.len(), sessions_before);
+    }
+
+    #[test]
+    fn renaming_the_second_tab_leaves_the_first_alone() {
+        let mut app = test_app();
+        let first = app.active_tab().title.clone();
+        app.add_tab(ViewportSize::new(29, 95)).expect("add a tab");
+        app.begin_tab_rename();
+        clear_buffer(&mut app);
+        typed(&mut app, "second");
+        app.handle_shortcut_key(press(KeyCode::Enter), Instant::now());
+
+        assert_eq!(app.tabs[0].title, first);
+        assert_eq!(app.tabs[1].title, "second");
     }
 
     #[test]
