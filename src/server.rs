@@ -17,7 +17,7 @@ use ratatui::{
     buffer::Cell,
     crossterm::{
         cursor::SetCursorStyle,
-        event::{Event, KeyCode, KeyEvent, KeyEventKind},
+        event::Event,
         execute,
         terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate},
     },
@@ -27,7 +27,9 @@ use ratatui::{
 use crate::{
     agent_icons::AgentIcons,
     app::{App, ShortcutAction},
+    config::Config,
     input, ipc,
+    keys::ClientKeys,
     protocol::{
         CONTRACT_VERSION, ClientCapabilities, ClientMessage, ClientViewport, ServerMessage,
         read_message, write_message,
@@ -129,7 +131,13 @@ impl AttachedClient {
     }
 }
 
-pub(crate) fn run(session: &str, socket_directory: Option<&PathBuf>) -> io::Result<()> {
+pub(crate) fn run(
+    session: &str,
+    socket_directory: Option<&PathBuf>,
+    config_path: Option<&PathBuf>,
+) -> io::Result<()> {
+    let (config, _) = Config::load(config_path)?;
+    let client_keys = config.bindings.client_keys();
     ipc::remove_stale_socket(session, socket_directory);
     let listener = ipc::bind(session, socket_directory).map_err(|error| {
         if error.kind() == io::ErrorKind::AddrInUse {
@@ -146,6 +154,7 @@ pub(crate) fn run(session: &str, socket_directory: Option<&PathBuf>) -> io::Resu
     let (mut events, event_sender) = EventQueue::new();
     let accept_shutdown = Arc::clone(&shutdown);
     let accept_events = event_sender.clone();
+    let accept_keys = client_keys.clone();
     thread::Builder::new()
         .name("shunt-accept".into())
         .spawn(move || {
@@ -155,9 +164,10 @@ pub(crate) fn run(session: &str, socket_directory: Option<&PathBuf>) -> io::Resu
                 // and the listener still has to answer `kill-server` and the next attach.
                 let events = accept_events.clone();
                 let shutdown = Arc::clone(&accept_shutdown);
+                let keys = accept_keys.clone();
                 if thread::Builder::new()
                     .name("shunt-connection".into())
-                    .spawn(move || serve_connection(stream, events, &shutdown))
+                    .spawn(move || serve_connection(stream, events, &shutdown, keys))
                     .is_err()
                 {
                     continue;
@@ -168,7 +178,7 @@ pub(crate) fn run(session: &str, socket_directory: Option<&PathBuf>) -> io::Resu
             }
         })?;
 
-    let result = serve(&mut events, event_sender, &shutdown);
+    let result = serve(&mut events, event_sender, &shutdown, config);
     // The listener lives on in the accept thread until the process goes, so the file it bound has
     // to be cleaned up here rather than by dropping it.
     ipc::release_socket(session, socket_directory);
@@ -177,7 +187,12 @@ pub(crate) fn run(session: &str, socket_directory: Option<&PathBuf>) -> io::Resu
 
 /// Reads the opening message, then either turns the connection into the attached client or performs
 /// the one-shot request it carried.
-fn serve_connection(stream: Stream, events: EventSender, shutdown: &Arc<AtomicBool>) {
+fn serve_connection(
+    stream: Stream,
+    events: EventSender,
+    shutdown: &Arc<AtomicBool>,
+    client_keys: ClientKeys,
+) {
     let mut reader = stream;
     let opening = match read_message::<ClientMessage>(&mut reader) {
         Ok(message) => message,
@@ -199,7 +214,7 @@ fn serve_connection(stream: Stream, events: EventSender, shutdown: &Arc<AtomicBo
                 );
                 return;
             }
-            attach(reader, events, viewport, capabilities);
+            attach(reader, events, viewport, capabilities, client_keys);
         }
         ClientMessage::Shutdown => {
             shutdown.store(true, Ordering::Relaxed);
@@ -214,6 +229,7 @@ fn attach(
     events: EventSender,
     viewport: ClientViewport,
     capabilities: ClientCapabilities,
+    client_keys: ClientKeys,
 ) {
     // `&Stream` is both `Read` and `Write`, which the crate recommends over `split` because a
     // dropped half does not shut the connection down.
@@ -224,6 +240,7 @@ fn attach(
         &mut &*stream,
         &ServerMessage::Attached {
             server_version: env!("CARGO_PKG_VERSION").to_owned(),
+            keys: client_keys,
         },
     )
     .is_err()
@@ -280,8 +297,9 @@ fn serve(
     events: &mut EventQueue,
     event_sender: EventSender,
     shutdown: &AtomicBool,
+    config: Config,
 ) -> io::Result<()> {
-    let mut app = App::new(ui::viewport_size(DETACHED_SCREEN), event_sender)?;
+    let mut app = App::with_config(ui::viewport_size(DETACHED_SCREEN), event_sender, config)?;
     let mut client: Option<AttachedClient> = None;
     let mut scheduler = PresentationScheduler::new(FRAME_INTERVAL);
     let mut next_maintenance = Instant::now();
@@ -446,8 +464,9 @@ fn handle_event(
             handle_input(event, app, attached, scheduler)?;
         }
         AppEvent::PrefixKey(key) => {
-            if client.is_some() && handle_prefix_key(key, app) {
-                scheduler.request();
+            if let Some(attached) = client.as_mut() {
+                let action = app.handle_prefix_key(key);
+                apply_shortcut(action, app, attached, scheduler)?;
             }
         }
         AppEvent::PtyDirty(session) => {
@@ -469,18 +488,35 @@ fn handle_event(
     Ok(())
 }
 
-/// The server's half of the prefix table. The client keeps only the commands that must work when
-/// the server does not, so everything else is decided here, next to the code that draws the result.
-/// An unrecognised command is dropped rather than passed to the shell, as tmux does.
-fn handle_prefix_key(key: KeyEvent, app: &mut App) -> bool {
-    if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
-        return false;
+/// Applies whatever a binding resolved to. Both direct keys and prefix commands come through here,
+/// so a command behaves the same however it was reached.
+fn apply_shortcut(
+    action: ShortcutAction,
+    app: &mut App,
+    client: &AttachedClient,
+    scheduler: &mut PresentationScheduler,
+) -> io::Result<()> {
+    match action {
+        // Only the direct key path can forward to a shell, and it does so before calling this.
+        ShortcutAction::Forward | ShortcutAction::Consumed => {}
+        ShortcutAction::Redraw => scheduler.request(),
+        ShortcutAction::NewSession => {
+            let sizes = ui::pane_sizes(client.screen, app);
+            let size = if app.drawer_is_visible() {
+                sizes.drawer
+            } else {
+                sizes.main
+            };
+            app.add_session(size)?;
+            scheduler.request();
+        }
+        ShortcutAction::NewTab => {
+            let sizes = ui::pane_sizes(client.screen, app);
+            app.add_tab(sizes.main)?;
+            scheduler.request();
+        }
     }
-    match key.code {
-        // `,` renames the current tab, the same key tmux uses for rename-window.
-        KeyCode::Char(',') => app.begin_tab_rename(),
-        _ => false,
-    }
+    Ok(())
 }
 
 fn handle_input(
@@ -490,32 +526,18 @@ fn handle_input(
     scheduler: &mut PresentationScheduler,
 ) -> io::Result<()> {
     match event {
-        Event::Key(key) => match app.handle_shortcut_key(key, Instant::now()) {
-            ShortcutAction::Forward => {
+        Event::Key(key) => {
+            let action = app.handle_shortcut_key(key, Instant::now());
+            if action == ShortcutAction::Forward {
                 let session = app.focused_session_mut();
                 let application_cursor = session.application_cursor();
                 if let Some(bytes) = input::encode_key(key, application_cursor) {
                     let _ = session.write(bytes);
                 }
+            } else {
+                apply_shortcut(action, app, client, scheduler)?;
             }
-            ShortcutAction::Consumed => {}
-            ShortcutAction::Redraw => scheduler.request(),
-            ShortcutAction::NewSession => {
-                let sizes = ui::pane_sizes(client.screen, app);
-                let size = if app.drawer_is_visible() {
-                    sizes.drawer
-                } else {
-                    sizes.main
-                };
-                app.add_session(size)?;
-                scheduler.request();
-            }
-            ShortcutAction::NewTab => {
-                let sizes = ui::pane_sizes(client.screen, app);
-                app.add_tab(sizes.main)?;
-                scheduler.request();
-            }
-        },
+        }
         Event::Paste(text) => {
             let session = app.focused_session_mut();
             let bytes = input::encode_paste(&text, session.bracketed_paste());
@@ -587,7 +609,7 @@ fn termination_flag() -> io::Result<Arc<AtomicBool>> {
 mod tests {
     use super::*;
     use crate::session::ViewportSize;
-    use ratatui::crossterm::event::KeyModifiers;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
     fn test_client() -> (AttachedClient, mpsc::Receiver<ServerMessage>) {
         let (output, pending) = mpsc::sync_channel(OUTPUT_QUEUE_CAPACITY);
@@ -626,56 +648,6 @@ mod tests {
 
     // A terminal that reports no area at all must not be able to take the server, and every shell
     // running under it, down with a panic.
-    #[test]
-    fn the_prefix_comma_opens_a_tab_rename() {
-        let mut app = App::new(ViewportSize::new(29, 95), EventSender::disconnected())
-            .expect("spawn initial shell");
-
-        let changed = handle_prefix_key(
-            KeyEvent::new_with_kind(KeyCode::Char(','), KeyModifiers::NONE, KeyEventKind::Press),
-            &mut app,
-        );
-
-        assert!(changed);
-        assert!(app.renaming_tab().is_some());
-    }
-
-    #[test]
-    fn an_unknown_prefix_command_changes_nothing() {
-        let mut app = App::new(ViewportSize::new(29, 95), EventSender::disconnected())
-            .expect("spawn initial shell");
-
-        for code in [KeyCode::Char('q'), KeyCode::F(4), KeyCode::Esc] {
-            assert!(
-                !handle_prefix_key(
-                    KeyEvent::new_with_kind(code, KeyModifiers::NONE, KeyEventKind::Press),
-                    &mut app
-                ),
-                "{code:?}"
-            );
-        }
-        assert!(app.renaming_tab().is_none());
-    }
-
-    // A release arriving after the command was already acted on must not fire it a second time.
-    #[test]
-    fn only_a_press_runs_a_prefix_command() {
-        let mut app = App::new(ViewportSize::new(29, 95), EventSender::disconnected())
-            .expect("spawn initial shell");
-
-        let changed = handle_prefix_key(
-            KeyEvent::new_with_kind(
-                KeyCode::Char(','),
-                KeyModifiers::NONE,
-                KeyEventKind::Release,
-            ),
-            &mut app,
-        );
-
-        assert!(!changed);
-        assert!(app.renaming_tab().is_none());
-    }
-
     #[test]
     fn an_empty_viewport_renders_nothing_instead_of_panicking() {
         let (output, pending) = mpsc::sync_channel(OUTPUT_QUEUE_CAPACITY);
@@ -825,7 +797,7 @@ mod tests {
         let directory = std::env::temp_dir().join(format!("shunt-attach-{}", std::process::id()));
         let session = "smoke";
         let serve_directory = directory.clone();
-        let server = thread::spawn(move || run(session, Some(&serve_directory)));
+        let server = thread::spawn(move || run(session, Some(&serve_directory), None));
 
         let deadline = Instant::now() + Duration::from_secs(10);
         let stream = loop {
@@ -882,7 +854,7 @@ mod tests {
         let directory = std::env::temp_dir().join(format!("shunt-contract-{}", std::process::id()));
         let session = "mismatch";
         let serve_directory = directory.clone();
-        let server = thread::spawn(move || run(session, Some(&serve_directory)));
+        let server = thread::spawn(move || run(session, Some(&serve_directory), None));
 
         let deadline = Instant::now() + Duration::from_secs(10);
         let stream = loop {

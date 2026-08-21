@@ -9,6 +9,8 @@ use ratatui::crossterm::event::{
 };
 
 use crate::{
+    config::{Config, Theme},
+    keys::{Action, Bindings, Command},
     notifications::Occasion,
     process::ProcessTracker,
     runtime::EventSender,
@@ -17,21 +19,10 @@ use crate::{
 };
 
 pub(crate) const RAIL_WIDTH: u16 = 5;
-pub(crate) const RAIL_SHORTCUT_HINTS: [&str; 18] = [
-    "a", "c", "d", "e", "g", "i", "m", "o", "p", "q", "r", "s", "u", "v", "w", "x", "y", "z",
-];
 const DEFAULT_DRAWER_WIDTH: u16 = 40;
 const MIN_PANE_WIDTH: u16 = 20;
 const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(400);
 const SHORTCUT_HINT_DELAY: Duration = Duration::from_millis(350);
-
-fn rail_shortcut_index(character: char) -> Option<usize> {
-    character.is_ascii_lowercase().then_some(())?;
-    let key = character as u8;
-    RAIL_SHORTCUT_HINTS
-        .iter()
-        .position(|hint| hint.as_bytes()[0] == key)
-}
 
 fn adjacent_index(current: usize, len: usize, down: bool) -> usize {
     if down {
@@ -232,18 +223,6 @@ struct RailClick {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum NavigationShortcut {
-    RailDown,
-    RailUp,
-    FocusDrawer,
-    FocusMain,
-    TabPrevious,
-    TabNext,
-    MoveTabLeft,
-    MoveTabRight,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ShortcutAction {
     Forward,
     Consumed,
@@ -326,10 +305,25 @@ pub(crate) struct App {
     shortcut_hints: ShortcutHints,
     terminal_focused: bool,
     rename: Option<TabRename>,
+    bindings: Bindings,
+    /// The rail letters, derived once from the bindings rather than recomputed per keypress.
+    rail_letters: Vec<char>,
+    pub(crate) theme: Theme,
 }
 
 impl App {
+    /// Only tests build an App without a configuration; the server always has one.
+    #[cfg(test)]
     pub(crate) fn new(size: ViewportSize, events: EventSender) -> io::Result<Self> {
+        Self::with_config(size, events, Config::defaults())
+    }
+
+    pub(crate) fn with_config(
+        size: ViewportSize,
+        events: EventSender,
+        config: Config,
+    ) -> io::Result<Self> {
+        let rail_letters = config.bindings.rail_alphabet();
         let mut app = Self {
             tabs: Vec::new(),
             active_tab: 0,
@@ -343,6 +337,9 @@ impl App {
             shortcut_hints: ShortcutHints::default(),
             terminal_focused: true,
             rename: None,
+            bindings: config.bindings,
+            rail_letters,
+            theme: config.theme,
         };
         app.add_tab(size)?;
         Ok(app)
@@ -433,93 +430,23 @@ impl App {
             return ShortcutAction::Forward;
         }
 
-        let shifted = key.modifiers.contains(KeyModifiers::SHIFT);
-        let navigation = match key.code {
-            KeyCode::Down => Some(NavigationShortcut::RailDown),
-            KeyCode::Up => Some(NavigationShortcut::RailUp),
-            KeyCode::Right => Some(NavigationShortcut::FocusDrawer),
-            KeyCode::Left => Some(NavigationShortcut::FocusMain),
-            KeyCode::Char(character) => match character.to_ascii_lowercase() {
-                // Ghostty's default macOS keybindings encode Option-Left/Right as Esc+b/f,
-                // which Crossterm reports as Alt+b/f.
-                'j' => Some(NavigationShortcut::RailDown),
-                'k' => Some(NavigationShortcut::RailUp),
-                'l' | 'f' => Some(NavigationShortcut::FocusDrawer),
-                'h' | 'b' => Some(NavigationShortcut::FocusMain),
-                '[' if shifted => Some(NavigationShortcut::MoveTabLeft),
-                ']' if shifted => Some(NavigationShortcut::MoveTabRight),
-                '[' => Some(NavigationShortcut::TabPrevious),
-                ']' => Some(NavigationShortcut::TabNext),
-                '{' => Some(NavigationShortcut::MoveTabLeft),
-                '}' => Some(NavigationShortcut::MoveTabRight),
-                _ => None,
-            },
-            _ => None,
-        };
-        if let Some(navigation) = navigation {
-            if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
-                return ShortcutAction::Consumed;
-            }
-            let changed = match navigation {
-                NavigationShortcut::RailDown => self.cycle_rail(true),
-                NavigationShortcut::RailUp => self.cycle_rail(false),
-                NavigationShortcut::FocusDrawer => self.focus_drawer(),
-                NavigationShortcut::FocusMain => self.focus_main(),
-                NavigationShortcut::TabPrevious => self.cycle_tabs(false),
-                NavigationShortcut::TabNext => self.cycle_tabs(true),
-                NavigationShortcut::MoveTabLeft => self.move_active_tab(false),
-                NavigationShortcut::MoveTabRight => self.move_active_tab(true),
-            };
-            return if changed {
-                ShortcutAction::Redraw
-            } else {
-                ShortcutAction::Consumed
-            };
+        if let Some(command) = self.bindings.resolve(&key, false) {
+            return self.run_command(command, key.kind);
         }
 
+        // Whatever the bindings did not claim may still belong to one of the two families that are
+        // generated rather than bound: the select modifier with a digit picks a tab, and with a rail
+        // letter picks a shell.
+        if key.modifiers.difference(KeyModifiers::SHIFT) != self.bindings.select_modifier() {
+            return ShortcutAction::Forward;
+        }
         let KeyCode::Char(character) = key.code else {
             return ShortcutAction::Forward;
         };
         let character = character.to_ascii_lowercase();
-        if character == 'n' {
-            if key.kind != KeyEventKind::Press {
-                return ShortcutAction::Consumed;
-            }
-            return if key.modifiers.contains(KeyModifiers::SHIFT)
-                || matches!(key.code, KeyCode::Char(character) if character.is_ascii_uppercase())
-            {
-                ShortcutAction::NewTab
-            } else {
-                ShortcutAction::NewSession
-            };
-        }
-        // Rename is also reachable as a prefix command; this is the same action under the Option
-        // scheme the rest of the shortcuts use.
-        if character == ',' {
-            if key.kind != KeyEventKind::Press {
-                return ShortcutAction::Consumed;
-            }
-            return if self.begin_tab_rename() {
-                ShortcutAction::Redraw
-            } else {
-                ShortcutAction::Consumed
-            };
-        }
-        if character == 't' {
-            if key.kind != KeyEventKind::Press {
-                return ShortcutAction::Consumed;
-            }
-            let was_visible = self.drawer_is_visible();
-            self.toggle_drawer();
-            return if self.drawer_is_visible() != was_visible {
-                ShortcutAction::Redraw
-            } else {
-                ShortcutAction::Consumed
-            };
-        }
         let target = match character {
             tab @ '1'..='9' => Some((true, tab as usize - '1' as usize)),
-            session => rail_shortcut_index(session).map(|index| (false, index)),
+            session => self.rail_index(session).map(|index| (false, index)),
         };
         let Some((tab_shortcut, index)) = target else {
             return ShortcutAction::Forward;
@@ -538,6 +465,81 @@ impl App {
         } else {
             ShortcutAction::Consumed
         }
+    }
+
+    /// Runs a bound command. Movement repeats when a key is held; the rest waits for a fresh press,
+    /// which is what the hand-written dispatch did before bindings were configurable.
+    fn run_command(&mut self, command: Command, kind: KeyEventKind) -> ShortcutAction {
+        let Command::Server(action) = command else {
+            // Detaching belongs to the client, so the server never acts on it.
+            return ShortcutAction::Consumed;
+        };
+        let repeatable = matches!(
+            action,
+            Action::TabPrevious
+                | Action::TabNext
+                | Action::MoveTabLeft
+                | Action::MoveTabRight
+                | Action::RailNext
+                | Action::RailPrevious
+                | Action::FocusDrawer
+                | Action::FocusMain
+        );
+        let accepted = if repeatable {
+            matches!(kind, KeyEventKind::Press | KeyEventKind::Repeat)
+        } else {
+            kind == KeyEventKind::Press
+        };
+        if !accepted {
+            return ShortcutAction::Consumed;
+        }
+
+        let changed = match action {
+            Action::NewShell => return ShortcutAction::NewSession,
+            Action::NewTab => return ShortcutAction::NewTab,
+            Action::TabPrevious => self.cycle_tabs(false),
+            Action::TabNext => self.cycle_tabs(true),
+            Action::MoveTabLeft => self.move_active_tab(false),
+            Action::MoveTabRight => self.move_active_tab(true),
+            Action::RailNext => self.cycle_rail(true),
+            Action::RailPrevious => self.cycle_rail(false),
+            Action::FocusDrawer => self.focus_drawer(),
+            Action::FocusMain => self.focus_main(),
+            Action::ToggleDrawer => {
+                let was_visible = self.drawer_is_visible();
+                self.toggle_drawer();
+                self.drawer_is_visible() != was_visible
+            }
+            Action::RenameTab => self.begin_tab_rename(),
+        };
+        if changed {
+            ShortcutAction::Redraw
+        } else {
+            ShortcutAction::Consumed
+        }
+    }
+
+    /// Resolves a key pressed after the prefix. The client forwards everything it does not own
+    /// itself, so an unbound key lands here and is dropped.
+    pub(crate) fn handle_prefix_key(&mut self, key: KeyEvent) -> ShortcutAction {
+        if self.rename.is_some() {
+            return self.handle_rename_key(key);
+        }
+        match self.bindings.resolve(&key, true) {
+            Some(command) => self.run_command(command, key.kind),
+            None => ShortcutAction::Consumed,
+        }
+    }
+
+    /// The letter shown beside the rail item at `index`, if the alphabet reaches that far.
+    pub(crate) fn rail_letter(&self, index: usize) -> Option<char> {
+        self.rail_letters.get(index).copied()
+    }
+
+    fn rail_index(&self, character: char) -> Option<usize> {
+        self.rail_letters
+            .iter()
+            .position(|letter| *letter == character)
     }
 
     /// Opens a rename on the active tab, seeded with its current title.
@@ -1373,6 +1375,95 @@ mod tests {
     }
 
     #[test]
+    fn the_prefix_comma_opens_a_tab_rename() {
+        let mut app = test_app();
+
+        let action = app.handle_prefix_key(press(KeyCode::Char(',')));
+
+        assert_eq!(action, ShortcutAction::Redraw);
+        assert!(app.renaming_tab().is_some());
+    }
+
+    #[test]
+    fn an_unbound_prefix_key_is_dropped() {
+        let mut app = test_app();
+
+        for code in [KeyCode::Char('q'), KeyCode::F(4), KeyCode::Esc] {
+            assert_eq!(
+                app.handle_prefix_key(press(code)),
+                ShortcutAction::Consumed,
+                "{code:?}"
+            );
+        }
+        assert!(app.renaming_tab().is_none());
+    }
+
+    // Detaching is the client's to run, so the server must not act on it a second time.
+    #[test]
+    fn the_prefix_detach_key_does_nothing_on_the_server() {
+        let mut app = test_app();
+
+        let action = app.handle_prefix_key(press(KeyCode::Char('d')));
+
+        assert_eq!(action, ShortcutAction::Consumed);
+        assert_eq!(app.tabs.len(), 1);
+    }
+
+    #[test]
+    fn a_release_does_not_run_a_prefix_command() {
+        let mut app = test_app();
+
+        let action = app.handle_prefix_key(KeyEvent::new_with_kind(
+            KeyCode::Char(','),
+            KeyModifiers::NONE,
+            KeyEventKind::Release,
+        ));
+
+        assert_eq!(action, ShortcutAction::Consumed);
+        assert!(app.renaming_tab().is_none());
+    }
+
+    // A configured binding has to drive the same dispatch the defaults do.
+    #[test]
+    fn a_configured_binding_replaces_the_default() {
+        let config = Config::from_toml("[keys]\nnew-tab = \"prefix-c\"\n").expect("config");
+        let mut app = App::with_config(MAIN_SIZE, EventSender::disconnected(), config)
+            .expect("spawn initial shell");
+
+        assert_eq!(
+            app.handle_prefix_key(press(KeyCode::Char('c'))),
+            ShortcutAction::NewTab
+        );
+        // Option-Shift-N no longer opens a tab. It falls back to the still-bound Option-N, which is
+        // the same leniency that keeps Option-Shift-T toggling the drawer.
+        assert_eq!(
+            app.handle_shortcut_key(
+                KeyEvent::new_with_kind(
+                    KeyCode::Char('N'),
+                    KeyModifiers::ALT | KeyModifiers::SHIFT,
+                    KeyEventKind::Press
+                ),
+                Instant::now()
+            ),
+            ShortcutAction::NewSession
+        );
+    }
+
+    // A rebound theme has to reach the renderer, which reads it off the App.
+    #[test]
+    fn a_configured_colour_reaches_the_app() {
+        let config = Config::from_toml("[colors]\nactive = \"#010203\"\n").expect("config");
+
+        let app = App::with_config(MAIN_SIZE, EventSender::disconnected(), config)
+            .expect("spawn initial shell");
+
+        assert_eq!(
+            app.theme.active,
+            ratatui::style::Color::Rgb(0x01, 0x02, 0x03)
+        );
+    }
+
+    #[test]
     fn a_rename_is_seeded_with_the_current_title() {
         let mut app = test_app();
         let original = app.active_tab().title.clone();
@@ -1502,17 +1593,19 @@ mod tests {
 
     #[test]
     fn rail_shortcut_positions_skip_navigation_and_action_letters() {
-        assert_eq!(rail_shortcut_index('a'), Some(0));
-        assert_eq!(rail_shortcut_index('g'), Some(4));
-        assert_eq!(rail_shortcut_index('i'), Some(5));
-        assert_eq!(rail_shortcut_index('m'), Some(6));
+        let app = test_app();
+
+        assert_eq!(app.rail_index('a'), Some(0));
+        assert_eq!(app.rail_index('g'), Some(4));
+        assert_eq!(app.rail_index('i'), Some(5));
+        assert_eq!(app.rail_index('m'), Some(6));
         for reserved in ['b', 'f', 'h', 'j', 'k', 'l', 'n', 't'] {
-            assert_eq!(rail_shortcut_index(reserved), None);
+            assert_eq!(app.rail_index(reserved), None, "{reserved}");
         }
-        assert_eq!(rail_shortcut_index('o'), Some(7));
-        assert_eq!(rail_shortcut_index('s'), Some(11));
-        assert_eq!(rail_shortcut_index('u'), Some(12));
-        assert_eq!(rail_shortcut_index('z'), Some(17));
+        assert_eq!(app.rail_index('o'), Some(7));
+        assert_eq!(app.rail_index('s'), Some(11));
+        assert_eq!(app.rail_index('u'), Some(12));
+        assert_eq!(app.rail_index('z'), Some(17));
     }
 
     #[test]

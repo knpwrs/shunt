@@ -19,8 +19,8 @@ use ratatui::crossterm::{
     cursor::SetCursorStyle,
     event::{
         self, DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange,
-        Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
-        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+        Event, KeyCode, KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+        PushKeyboardEnhancementFlags,
     },
     execute,
     terminal::{
@@ -29,7 +29,10 @@ use ratatui::crossterm::{
 };
 
 use crate::{
-    agent_icons, ipc,
+    agent_icons,
+    config::Config,
+    ipc,
+    keys::ClientKeys,
     protocol::{
         CONTRACT_VERSION, ClientMessage, ClientViewport, ServerMessage, read_message, write_message,
     },
@@ -59,19 +62,10 @@ enum Dispatch {
     Swallow,
 }
 
-/// Ctrl-G opens a prefix, the way tmux uses Ctrl-B. The prefix is resolved here rather than on the
-/// server so that detaching still works when the server has stopped answering.
-fn is_prefix(key: &KeyEvent) -> bool {
-    // Terminals honouring the keyboard enhancement flags report the modifier separately; the rest
-    // send the C0 control byte.
-    (key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('g'))
-        || key.code == KeyCode::Char('\u{7}')
-}
-
 /// Resolves one event against the prefix, returning what to do and whether a prefix is still
 /// pending afterwards. Only the commands that have to survive an unresponsive server are decided
 /// here; every other prefix key goes to the server, which owns the rest of the table.
-fn classify(event: &Event, pending: bool) -> (Dispatch, bool) {
+fn classify(event: &Event, pending: bool, keys: &ClientKeys) -> (Dispatch, bool) {
     let Event::Key(key) = event else {
         return (Dispatch::Forward, pending);
     };
@@ -87,39 +81,43 @@ fn classify(event: &Event, pending: bool) -> (Dispatch, bool) {
         if matches!(key.code, KeyCode::Modifier(_)) {
             return (Dispatch::Swallow, true);
         }
-        if is_prefix(key) {
+        if keys.is_prefix(key) {
             return (Dispatch::SendPrefix, false);
         }
-        return match key.code {
-            KeyCode::Char('d' | 'D') => (Dispatch::Detach, false),
-            _ => (Dispatch::SendPrefixKey, false),
-        };
+        if keys.is_detach(key) {
+            return (Dispatch::Detach, false);
+        }
+        return (Dispatch::SendPrefixKey, false);
     }
 
-    if pressed && is_prefix(key) {
+    if pressed && keys.is_prefix(key) {
         return (Dispatch::Swallow, true);
     }
     (Dispatch::Forward, false)
 }
 
-fn prefix_event() -> Event {
-    Event::Key(KeyEvent::new_with_kind(
-        KeyCode::Char('g'),
-        KeyModifiers::CONTROL,
-        KeyEventKind::Press,
-    ))
-}
-
 pub(crate) fn attach(
     session: &str,
     socket_directory: Option<&PathBuf>,
+    config_path: Option<&PathBuf>,
     allow_start: bool,
 ) -> io::Result<()> {
+    // Read the configuration here as well as on the server, purely so a mistake in it is reported
+    // on the terminal the user is looking at rather than by a server that exits into a null stdio.
+    // This is also where the default file gets written, for the same reason: the client has somewhere
+    // to say so.
+    if let (_, Some(written)) = Config::load(config_path)? {
+        eprintln!(
+            "shunt: wrote the default configuration to {}",
+            written.display()
+        );
+    }
+
     let stream = match ipc::connect(session, socket_directory) {
         Ok(stream) => stream,
         Err(error) if allow_start => {
             let _ = error;
-            start_server(session, socket_directory)?
+            start_server(session, socket_directory, config_path)?
         }
         Err(error) => {
             return Err(io::Error::new(
@@ -144,20 +142,20 @@ pub(crate) fn attach(
         },
     )?;
 
-    match read_message::<ServerMessage>(&mut &*stream)? {
-        ServerMessage::Attached { .. } => {}
+    let keys = match read_message::<ServerMessage>(&mut &*stream)? {
+        ServerMessage::Attached { keys, .. } => keys,
         ServerMessage::Rejected(reason) => {
             return Err(io::Error::other(format!(
                 "server refused the connection: {reason}"
             )));
         }
         _ => return Err(io::Error::other("server did not acknowledge the attach")),
-    }
+    };
 
     let _guard = TerminalGuard::enter()?;
     let finished = Arc::new(AtomicBool::new(false));
     let pump = spawn_output_pump(Arc::clone(&stream), Arc::clone(&finished))?;
-    let result = forward_input(&stream, &finished);
+    let result = forward_input(&stream, &finished, &keys);
     let _ = pump.join();
     result
 }
@@ -187,14 +185,14 @@ fn spawn_output_pump(
         })
 }
 
-fn forward_input(stream: &Stream, finished: &AtomicBool) -> io::Result<()> {
+fn forward_input(stream: &Stream, finished: &AtomicBool, keys: &ClientKeys) -> io::Result<()> {
     let mut pending = false;
     while !finished.load(Ordering::Acquire) {
         if !event::poll(EVENT_POLL_INTERVAL)? {
             continue;
         }
         let event = event::read()?;
-        let (dispatch, next) = classify(&event, pending);
+        let (dispatch, next) = classify(&event, pending, keys);
         pending = next;
         let outgoing = match dispatch {
             Dispatch::Swallow => continue,
@@ -207,7 +205,7 @@ fn forward_input(stream: &Stream, finished: &AtomicBool) -> io::Result<()> {
                 // `classify` only asks for this on a key event.
                 other => ClientMessage::Input(other),
             },
-            Dispatch::SendPrefix => ClientMessage::Input(prefix_event()),
+            Dispatch::SendPrefix => ClientMessage::Input(Event::Key(keys.prefix.as_key_event())),
             Dispatch::Forward => ClientMessage::Input(event),
         };
         if write_message(&mut &*stream, &outgoing).is_err() {
@@ -218,7 +216,11 @@ fn forward_input(stream: &Stream, finished: &AtomicBool) -> io::Result<()> {
 }
 
 /// Spawns a server for the session and waits for its socket to answer.
-fn start_server(session: &str, socket_directory: Option<&PathBuf>) -> io::Result<Stream> {
+fn start_server(
+    session: &str,
+    socket_directory: Option<&PathBuf>,
+    config_path: Option<&PathBuf>,
+) -> io::Result<Stream> {
     let executable = std::env::current_exe()?;
     let mut command = Command::new(executable);
     command
@@ -230,6 +232,9 @@ fn start_server(session: &str, socket_directory: Option<&PathBuf>) -> io::Result
         .stderr(Stdio::null());
     if let Some(directory) = socket_directory {
         command.arg("--socket-dir").arg(directory);
+    }
+    if let Some(path) = config_path {
+        command.arg("--config").arg(path);
     }
     detach_from_terminal(&mut command);
     let mut child = command.spawn()?;
@@ -368,6 +373,13 @@ fn install_panic_hook() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
+    use ratatui::crossterm::event::{KeyEvent, KeyModifiers};
+
+    /// The default table, which is what a client is handed unless the file says otherwise.
+    fn keys() -> ClientKeys {
+        Config::defaults().bindings.client_keys()
+    }
 
     fn press(code: KeyCode, modifiers: KeyModifiers) -> Event {
         Event::Key(KeyEvent::new_with_kind(
@@ -379,8 +391,11 @@ mod tests {
 
     #[test]
     fn the_prefix_alone_sends_nothing_and_waits_for_a_command() {
-        let (dispatch, pending) =
-            classify(&press(KeyCode::Char('g'), KeyModifiers::CONTROL), false);
+        let (dispatch, pending) = classify(
+            &press(KeyCode::Char('g'), KeyModifiers::CONTROL),
+            false,
+            &keys(),
+        );
 
         assert_eq!(dispatch, Dispatch::Swallow);
         assert!(pending, "the prefix must stay armed for the next key");
@@ -388,7 +403,11 @@ mod tests {
 
     #[test]
     fn the_prefix_then_d_detaches() {
-        let (dispatch, pending) = classify(&press(KeyCode::Char('d'), KeyModifiers::NONE), true);
+        let (dispatch, pending) = classify(
+            &press(KeyCode::Char('d'), KeyModifiers::NONE),
+            true,
+            &keys(),
+        );
 
         assert_eq!(dispatch, Dispatch::Detach);
         assert!(!pending);
@@ -396,21 +415,27 @@ mod tests {
 
     #[test]
     fn a_capital_d_detaches_too() {
-        let (dispatch, _) = classify(&press(KeyCode::Char('D'), KeyModifiers::SHIFT), true);
+        let (dispatch, _) = classify(
+            &press(KeyCode::Char('D'), KeyModifiers::SHIFT),
+            true,
+            &keys(),
+        );
 
         assert_eq!(dispatch, Dispatch::Detach);
     }
 
     #[test]
     fn the_prefix_twice_sends_one_literal_prefix_to_the_shell() {
-        let (dispatch, pending) = classify(&press(KeyCode::Char('g'), KeyModifiers::CONTROL), true);
+        let (dispatch, pending) = classify(
+            &press(KeyCode::Char('g'), KeyModifiers::CONTROL),
+            true,
+            &keys(),
+        );
 
         assert_eq!(dispatch, Dispatch::SendPrefix);
         assert!(!pending);
         // Ctrl-G is the seventh letter, so the shell must receive a bare 0x07.
-        let Event::Key(key) = prefix_event() else {
-            panic!("the prefix must be a key event");
-        };
+        let key = keys().prefix.as_key_event();
         assert_eq!(crate::input::encode_key(key, false), Some(vec![0x07]));
     }
 
@@ -419,7 +444,7 @@ mod tests {
     #[test]
     fn an_unowned_prefix_command_goes_to_the_server() {
         for code in [KeyCode::Char(','), KeyCode::Char('q'), KeyCode::F(1)] {
-            let (dispatch, pending) = classify(&press(code, KeyModifiers::NONE), true);
+            let (dispatch, pending) = classify(&press(code, KeyModifiers::NONE), true, &keys());
             assert_eq!(dispatch, Dispatch::SendPrefixKey, "{code:?}");
             assert!(!pending);
         }
@@ -433,7 +458,7 @@ mod tests {
             KeyModifiers::ALT,
         );
 
-        let (dispatch, pending) = classify(&event, true);
+        let (dispatch, pending) = classify(&event, true, &keys());
 
         assert_eq!(dispatch, Dispatch::Swallow);
         assert!(pending, "the prefix must still be armed");
@@ -446,7 +471,7 @@ mod tests {
             press(KeyCode::Char('g'), KeyModifiers::ALT),
             press(KeyCode::Char('h'), KeyModifiers::CONTROL),
         ] {
-            let (dispatch, pending) = classify(&event, false);
+            let (dispatch, pending) = classify(&event, false, &keys());
             assert_eq!(dispatch, Dispatch::Forward, "{event:?}");
             assert!(!pending);
         }
@@ -462,7 +487,7 @@ mod tests {
             KeyEventKind::Release,
         ));
 
-        let (dispatch, pending) = classify(&release, true);
+        let (dispatch, pending) = classify(&release, true, &keys());
 
         assert_eq!(dispatch, Dispatch::Swallow);
         assert!(pending);
@@ -471,8 +496,11 @@ mod tests {
     // Terminals that ignore the keyboard enhancement flags report Ctrl-G as the raw C0 byte.
     #[test]
     fn the_control_byte_spelling_of_the_prefix_is_recognised() {
-        let (dispatch, pending) =
-            classify(&press(KeyCode::Char('\u{7}'), KeyModifiers::NONE), false);
+        let (dispatch, pending) = classify(
+            &press(KeyCode::Char('\u{7}'), KeyModifiers::NONE),
+            false,
+            &keys(),
+        );
 
         assert_eq!(dispatch, Dispatch::Swallow);
         assert!(pending);
@@ -481,7 +509,7 @@ mod tests {
     // Mouse, resize, and focus must not be eaten while the prefix waits for its command.
     #[test]
     fn a_pending_prefix_does_not_swallow_other_events() {
-        let (dispatch, pending) = classify(&Event::Resize(100, 30), true);
+        let (dispatch, pending) = classify(&Event::Resize(100, 30), true, &keys());
 
         assert_eq!(dispatch, Dispatch::Forward);
         assert!(pending);

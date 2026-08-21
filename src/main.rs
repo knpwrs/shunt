@@ -5,9 +5,11 @@ mod agent_icons;
 mod app;
 mod cli;
 mod client;
+mod config;
 mod icons;
 mod input;
 mod ipc;
+mod keys;
 mod nerd_font;
 mod notifications;
 mod process;
@@ -37,11 +39,14 @@ fn main() -> ExitCode {
 fn dispatch(cli: &Cli) -> io::Result<()> {
     let session = cli.session.session.as_str();
     let socket_directory = cli.socket_dir();
+    let config_path = cli.config();
 
     match cli.command {
-        None => client::attach(session, socket_directory, true),
-        Some(Command::Attach { no_start }) => client::attach(session, socket_directory, !no_start),
-        Some(Command::Server) => server::run(session, socket_directory),
+        None => client::attach(session, socket_directory, config_path, true),
+        Some(Command::Attach { no_start }) => {
+            client::attach(session, socket_directory, config_path, !no_start)
+        }
+        Some(Command::Server) => server::run(session, socket_directory, config_path),
         Some(Command::Ls) => list_sessions(socket_directory),
         Some(Command::KillServer) => kill_server(session, socket_directory),
     }

@@ -11,7 +11,8 @@ use tui_term::widget::{Cursor, PseudoTerminal, Screen as TerminalScreen};
 
 use crate::{
     agent_icons::{self, AgentIcons},
-    app::{App, RAIL_SHORTCUT_HINTS, RAIL_WIDTH},
+    app::{App, RAIL_WIDTH},
+    config::Theme,
     session::ViewportSize,
 };
 
@@ -22,17 +23,6 @@ const ROLE_BORDER_GLYPH: &str = "┃";
 const IDLE_BORDER_GLYPH: &str = "│";
 const TAB_HINTS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
 const RENAME_CARET_GLYPH: &str = "▏";
-
-const CANVAS: Color = Color::Rgb(10, 12, 16);
-const CHROME: Color = Color::Rgb(20, 24, 31);
-const RAIL: Color = Color::Rgb(29, 35, 45);
-const ACTIVE: Color = Color::Rgb(119, 158, 201);
-const ATTENTION: Color = Color::Rgb(214, 105, 82);
-const RAIL_ROLE_BORDER: Color = Color::Rgb(151, 202, 255);
-const DRAG: Color = Color::Rgb(230, 183, 92);
-const DRAG_SURFACE: Color = Color::Rgb(65, 55, 36);
-const TEXT: Color = Color::Rgb(218, 224, 232);
-const MUTED: Color = Color::Rgb(105, 116, 132);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RailRole {
@@ -132,7 +122,7 @@ pub(crate) fn render(
         )
     };
 
-    frame.render_widget(Block::new().style(Style::new().bg(CANVAS)), main);
+    frame.render_widget(Block::new().style(Style::new().bg(app.theme.canvas)), main);
     if main.width > 0 && main.height > 0 {
         let tab = app.active_tab();
         let parser = tab.sessions[tab.main_session].parser.read();
@@ -141,7 +131,10 @@ pub(crate) fn render(
 
     let mut targets = vec![HitTarget::MainPane { area: main }];
     if let Some(drawer) = drawer {
-        frame.render_widget(Block::new().style(Style::new().bg(CANVAS)), drawer);
+        frame.render_widget(
+            Block::new().style(Style::new().bg(app.theme.canvas)),
+            drawer,
+        );
         if drawer.width > 0
             && drawer.height > 0
             && let Some(index) = app.active_tab().drawer_session
@@ -154,7 +147,10 @@ pub(crate) fn render(
 
     targets.extend(render_tabs(frame, app, bottom_bar, now));
     if let Some(drawer_bottom) = drawer_bottom {
-        frame.render_widget(Block::new().style(Style::new().bg(CHROME)), drawer_bottom);
+        frame.render_widget(
+            Block::new().style(Style::new().bg(app.theme.chrome)),
+            drawer_bottom,
+        );
     }
     targets.extend(render_rail(frame, app, agent_icons, rail, now));
     let cursor_position = focused_cursor_position(area, app);
@@ -295,7 +291,13 @@ pub(crate) fn attention_is_visible(app: &App, screen: Rect) -> bool {
     false
 }
 
-fn attention_background(base: Color, since: Instant, now: Instant, animated: bool) -> Color {
+fn attention_background(
+    base: Color,
+    since: Instant,
+    now: Instant,
+    animated: bool,
+    theme: &Theme,
+) -> Color {
     const PERIOD: Duration = Duration::from_millis(1_600);
     let wave = if animated {
         let phase = now.saturating_duration_since(since).as_secs_f64() / PERIOD.as_secs_f64();
@@ -303,7 +305,7 @@ fn attention_background(base: Color, since: Instant, now: Instant, animated: boo
     } else {
         1.0
     };
-    blend_rgb(base, ATTENTION, 0.45 + 0.55 * wave)
+    blend_rgb(base, theme.attention, 0.45 + 0.55 * wave)
 }
 
 fn blend_rgb(base: Color, target: Color, amount: f64) -> Color {
@@ -323,7 +325,7 @@ fn blend_rgb(base: Color, target: Color, amount: f64) -> Color {
 }
 
 fn render_tabs(frame: &mut Frame<'_>, app: &App, area: Rect, now: Instant) -> Vec<HitTarget> {
-    frame.render_widget(Block::new().style(Style::new().bg(CHROME)), area);
+    frame.render_widget(Block::new().style(Style::new().bg(app.theme.chrome)), area);
     if area.width == 0 {
         return Vec::new();
     }
@@ -367,30 +369,37 @@ fn render_tabs(frame: &mut Frame<'_>, app: &App, area: Rect, now: Instant) -> Ve
         let dragging = app.dragged_tab_index() == Some(index);
         let attention = tab.attention_since().map(|since| {
             attention_background(
-                if selected { ACTIVE } else { CHROME },
+                if selected {
+                    app.theme.active
+                } else {
+                    app.theme.chrome
+                },
                 since,
                 now,
                 app.terminal_focused(),
+                &app.theme,
             )
         });
         let editing = matches!(renaming, Some((tab, _)) if tab == index);
         let style = if editing {
             Style::new()
-                .fg(TEXT)
-                .bg(DRAG_SURFACE)
+                .fg(app.theme.text)
+                .bg(app.theme.drag_surface)
                 .add_modifier(Modifier::BOLD)
         } else if dragging {
             Style::new()
-                .fg(CANVAS)
-                .bg(DRAG)
+                .fg(app.theme.canvas)
+                .bg(app.theme.drag)
                 .add_modifier(Modifier::BOLD)
         } else if selected {
             Style::new()
-                .fg(CHROME)
-                .bg(attention.unwrap_or(ACTIVE))
+                .fg(app.theme.chrome)
+                .bg(attention.unwrap_or(app.theme.active))
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::new().fg(MUTED).bg(attention.unwrap_or(CHROME))
+            Style::new()
+                .fg(app.theme.muted)
+                .bg(attention.unwrap_or(app.theme.chrome))
         };
         let line = if let Some((_, buffer)) = renaming.filter(|(tab, _)| *tab == index) {
             Line::from(vec![
@@ -398,7 +407,7 @@ fn render_tabs(frame: &mut Frame<'_>, app: &App, area: Rect, now: Instant) -> Ve
                 Span::raw(buffer),
                 Span::styled(
                     RENAME_CARET_GLYPH,
-                    Style::new().fg(DRAG).add_modifier(Modifier::BOLD),
+                    Style::new().fg(app.theme.drag).add_modifier(Modifier::BOLD),
                 ),
                 Span::raw(" "),
             ])
@@ -412,7 +421,7 @@ fn render_tabs(frame: &mut Frame<'_>, app: &App, area: Rect, now: Instant) -> Ve
                 Span::styled(
                     TAB_HINTS[index],
                     Style::new()
-                        .fg(DRAG)
+                        .fg(app.theme.drag)
                         .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
                 ),
                 Span::raw(" "),
@@ -443,8 +452,8 @@ fn render_tabs(frame: &mut Frame<'_>, app: &App, area: Rect, now: Instant) -> Ve
         frame.render_widget(
             Paragraph::new("+").alignment(Alignment::Center).style(
                 Style::new()
-                    .fg(TEXT)
-                    .bg(CHROME)
+                    .fg(app.theme.text)
+                    .bg(app.theme.chrome)
                     .add_modifier(Modifier::BOLD),
             ),
             plus_area,
@@ -453,7 +462,7 @@ fn render_tabs(frame: &mut Frame<'_>, app: &App, area: Rect, now: Instant) -> Ve
             frame.render_widget(
                 Paragraph::new("N").style(
                     Style::new()
-                        .fg(DRAG)
+                        .fg(app.theme.drag)
                         .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
                 ),
                 Rect::new(plus_area.x, plus_area.y, 1, plus_area.height),
@@ -476,8 +485,8 @@ fn render_rail(
     frame.render_widget(
         Block::new()
             .borders(Borders::LEFT)
-            .border_style(Style::new().fg(MUTED))
-            .style(Style::new().bg(RAIL)),
+            .border_style(Style::new().fg(app.theme.muted))
+            .style(Style::new().bg(app.theme.rail)),
         area,
     );
     if area.width == 0 || area.height == 0 {
@@ -516,25 +525,42 @@ fn render_rail(
         let dragging = app.dragged_session_index() == Some(index);
         let icon = session.icon();
         let foreground = if session.is_finished() {
-            MUTED
+            app.theme.muted
         } else {
             icon.color
         };
-        let attention = session
-            .attention_since()
-            .map(|since| attention_background(RAIL, since, now, app.terminal_focused()));
+        let attention = session.attention_since().map(|since| {
+            attention_background(
+                app.theme.rail,
+                since,
+                now,
+                app.terminal_focused(),
+                &app.theme,
+            )
+        });
         let agent = icon
             .agent
             .filter(|_| !session.is_finished() && agent_icons.is_enabled());
         let glyph = if agent.is_some() { "" } else { icon.glyph };
         render_rail_item(
-            frame, item_area, glyph, foreground, role, dragging, attention,
+            &app.theme,
+            frame,
+            item_area,
+            RailItem {
+                glyph,
+                foreground,
+                role,
+                dragging,
+                attention,
+            },
         );
         if let Some(agent) = agent {
             agent_icons.render(frame, agent, rail_agent_icon_area(item_area, role));
         }
-        if app.shortcut_hints_visible() && index < RAIL_SHORTCUT_HINTS.len() {
-            render_rail_hint(frame, item_area, RAIL_SHORTCUT_HINTS[index]);
+        if app.shortcut_hints_visible()
+            && let Some(letter) = app.rail_letter(index)
+        {
+            render_rail_hint(frame, item_area, letter, &app.theme);
         }
         targets.push(HitTarget::Session {
             index,
@@ -545,9 +571,20 @@ fn render_rail(
 
     if y.saturating_add(RAIL_ITEM_HEIGHT) <= area.bottom() {
         let plus_area = Rect::new(area.x, y, area.width, RAIL_ITEM_HEIGHT);
-        render_rail_item(frame, plus_area, "+", ACTIVE, RailRole::Idle, false, None);
+        render_rail_item(
+            &app.theme,
+            frame,
+            plus_area,
+            RailItem {
+                glyph: "+",
+                foreground: app.theme.active,
+                role: RailRole::Idle,
+                dragging: false,
+                attention: None,
+            },
+        );
         if app.shortcut_hints_visible() {
-            render_rail_hint(frame, plus_area, "n");
+            render_rail_hint(frame, plus_area, 'n', &app.theme);
         }
         targets.push(HitTarget::NewSession { area: plus_area });
     }
@@ -578,7 +615,7 @@ fn rail_agent_icon_area(area: Rect, role: RailRole) -> Rect {
     )
 }
 
-fn render_rail_hint(frame: &mut Frame<'_>, rail_item_area: Rect, hint: &'static str) {
+fn render_rail_hint(frame: &mut Frame<'_>, rail_item_area: Rect, hint: char, theme: &Theme) {
     if rail_item_area.x == 0 || rail_item_area.height == 0 {
         return;
     }
@@ -588,32 +625,40 @@ fn render_rail_hint(frame: &mut Frame<'_>, rail_item_area: Rect, hint: &'static 
         .saturating_add(rail_item_area.height.saturating_sub(1) / 2);
     let hint_area = Rect::new(rail_item_area.x - 1, content_y, 1, 1);
     frame.render_widget(
-        Paragraph::new(hint).style(
+        Paragraph::new(hint.to_string()).style(
             Style::new()
-                .fg(DRAG)
+                .fg(theme.drag)
                 .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
         ),
         hint_area,
     );
 }
 
-fn render_rail_item(
-    frame: &mut Frame<'_>,
-    area: Rect,
+/// How one rail item looks, bundled so the renderer keeps a readable signature.
+struct RailItem {
     glyph: &'static str,
     foreground: Color,
     role: RailRole,
     dragging: bool,
     attention: Option<Color>,
-) {
+}
+
+fn render_rail_item(theme: &Theme, frame: &mut Frame<'_>, area: Rect, item: RailItem) {
+    let RailItem {
+        glyph,
+        foreground,
+        role,
+        dragging,
+        attention,
+    } = item;
     if area.width == 0 || area.height == 0 {
         return;
     }
 
     let background = if dragging {
-        DRAG_SURFACE
+        theme.drag_surface
     } else {
-        attention.unwrap_or(RAIL)
+        attention.unwrap_or(theme.rail)
     };
     frame.render_widget(Block::new().style(Style::new().bg(background)), area);
 
@@ -632,9 +677,9 @@ fn render_rail_item(
     );
 
     let (left_symbol, left_foreground) = match (dragging, role) {
-        (true, _) => (IDLE_BORDER_GLYPH, DRAG),
-        (false, RailRole::Main) => (ROLE_BORDER_GLYPH, RAIL_ROLE_BORDER),
-        (false, RailRole::Idle | RailRole::Drawer) => (IDLE_BORDER_GLYPH, MUTED),
+        (true, _) => (IDLE_BORDER_GLYPH, theme.drag),
+        (false, RailRole::Main) => (ROLE_BORDER_GLYPH, theme.rail_role_border),
+        (false, RailRole::Idle | RailRole::Drawer) => (IDLE_BORDER_GLYPH, theme.muted),
     };
     paint_rail_border(
         frame,
@@ -650,7 +695,7 @@ fn render_rail_item(
             area,
             area.right() - 1,
             ROLE_BORDER_GLYPH,
-            RAIL_ROLE_BORDER,
+            theme.rail_role_border,
             background,
         );
     }
@@ -816,19 +861,30 @@ mod tests {
 
         let rendered = terminal
             .draw(|frame| {
-                render_rail_item(frame, frame.area(), "P", color, RailRole::Idle, false, None);
+                render_rail_item(
+                    &Theme::default(),
+                    frame,
+                    frame.area(),
+                    RailItem {
+                        glyph: "P",
+                        foreground: color,
+                        role: RailRole::Idle,
+                        dragging: false,
+                        attention: None,
+                    },
+                );
             })
             .unwrap();
         let glyph = &rendered.buffer[(2, 1)];
 
         assert_eq!(glyph.symbol(), "P");
         assert_eq!(glyph.fg, color);
-        assert_eq!(glyph.bg, RAIL);
+        assert_eq!(glyph.bg, Theme::default().rail);
         for y in 0..3 {
             let edge = &rendered.buffer[(0, y)];
             assert_eq!(edge.symbol(), IDLE_BORDER_GLYPH);
-            assert_eq!(edge.fg, MUTED);
-            assert_eq!(edge.bg, RAIL);
+            assert_eq!(edge.fg, Theme::default().muted);
+            assert_eq!(edge.bg, Theme::default().rail);
         }
     }
 
@@ -841,22 +897,28 @@ mod tests {
         let rendered = terminal
             .draw(|frame| {
                 render_rail_item(
+                    &Theme::default(),
                     frame,
                     Rect::new(0, 0, 5, 3),
-                    "M",
-                    process_color,
-                    RailRole::Main,
-                    false,
-                    None,
+                    RailItem {
+                        glyph: "M",
+                        foreground: process_color,
+                        role: RailRole::Main,
+                        dragging: false,
+                        attention: None,
+                    },
                 );
                 render_rail_item(
+                    &Theme::default(),
                     frame,
                     Rect::new(5, 0, 5, 3),
-                    "D",
-                    process_color,
-                    RailRole::Drawer,
-                    false,
-                    None,
+                    RailItem {
+                        glyph: "D",
+                        foreground: process_color,
+                        role: RailRole::Drawer,
+                        dragging: false,
+                        attention: None,
+                    },
                 );
             })
             .unwrap();
@@ -866,14 +928,14 @@ mod tests {
             let main_edge = &rendered.buffer[(0, y)];
             let drawer_edge = &rendered.buffer[(9, y)];
             assert_eq!(main_edge.symbol(), ROLE_BORDER_GLYPH);
-            assert_eq!(main_edge.fg, RAIL_ROLE_BORDER);
-            assert_eq!(main_edge.bg, RAIL);
+            assert_eq!(main_edge.fg, Theme::default().rail_role_border);
+            assert_eq!(main_edge.bg, Theme::default().rail);
             assert_eq!(drawer_edge.symbol(), ROLE_BORDER_GLYPH);
-            assert_eq!(drawer_edge.fg, RAIL_ROLE_BORDER);
-            assert_eq!(drawer_edge.bg, RAIL);
+            assert_eq!(drawer_edge.fg, Theme::default().rail_role_border);
+            assert_eq!(drawer_edge.bg, Theme::default().rail);
         }
-        assert_eq!(main_glyph.bg, RAIL);
-        assert_eq!(drawer_glyph.bg, RAIL);
+        assert_eq!(main_glyph.bg, Theme::default().rail);
+        assert_eq!(drawer_glyph.bg, Theme::default().rail);
     }
 
     /// The rename is edited in place inside the tab, so the tab bar has to show the buffer, mark a
@@ -971,10 +1033,11 @@ mod tests {
                 .expect("hinted tab target");
             let hint = &rendered.buffer[(area.x + 1, area.y)];
             assert_eq!(hint.symbol(), *expected);
-            assert_eq!(hint.fg, DRAG);
+            assert_eq!(hint.fg, Theme::default().drag);
         }
 
-        for (index, expected) in RAIL_SHORTCUT_HINTS.iter().take(2).enumerate() {
+        for index in 0..2 {
+            let expected = app.rail_letter(index).expect("a rail letter").to_string();
             let area = targets
                 .iter()
                 .find_map(|target| match target {
@@ -989,18 +1052,22 @@ mod tests {
             let hint = &rendered.buffer[(hint_x, area.y + 1)];
             let icon = &rendered.buffer[(area.x + 2, area.y + 1)];
             assert!(hint_x < area.x);
-            assert_eq!(hint.symbol(), *expected);
-            assert_eq!(hint.fg, DRAG);
+            assert_eq!(hint.symbol(), expected);
+            assert_eq!(hint.fg, Theme::default().drag);
             assert_eq!(icon.symbol(), app.active_tab().sessions[index].icon().glyph);
-            assert_ne!(icon.symbol(), *expected);
+            assert_ne!(icon.symbol(), expected);
         }
 
-        for reserved in ["b", "f", "h", "j", "k", "l", "n", "t"] {
-            assert!(!RAIL_SHORTCUT_HINTS.contains(&reserved));
+        for reserved in ['b', 'f', 'h', 'j', 'k', 'l', 'n', 't'] {
+            assert_eq!(app.rail_letter(usize::MAX), None, "the alphabet is finite");
+            assert!(
+                (0..26).all(|index| app.rail_letter(index) != Some(reserved)),
+                "{reserved} is bound and must not be a rail letter"
+            );
         }
-        assert_eq!(RAIL_SHORTCUT_HINTS[6], "m");
-        assert_eq!(RAIL_SHORTCUT_HINTS[7], "o");
-        assert_eq!(RAIL_SHORTCUT_HINTS[12], "u");
+        assert_eq!(app.rail_letter(6), Some('m'));
+        assert_eq!(app.rail_letter(7), Some('o'));
+        assert_eq!(app.rail_letter(12), Some('u'));
 
         let new_tab = targets
             .iter()
@@ -1010,7 +1077,10 @@ mod tests {
             })
             .expect("new tab target");
         assert_eq!(rendered.buffer[(new_tab.x, new_tab.y)].symbol(), "N");
-        assert_eq!(rendered.buffer[(new_tab.x, new_tab.y)].fg, DRAG);
+        assert_eq!(
+            rendered.buffer[(new_tab.x, new_tab.y)].fg,
+            Theme::default().drag
+        );
         assert_eq!(rendered.buffer[(new_tab.x + 1, new_tab.y)].symbol(), "+");
 
         let new_session = targets
@@ -1025,7 +1095,10 @@ mod tests {
             .checked_sub(1)
             .expect("rail has room for hint");
         assert_eq!(rendered.buffer[(hint_x, new_session.y + 1)].symbol(), "n");
-        assert_eq!(rendered.buffer[(hint_x, new_session.y + 1)].fg, DRAG);
+        assert_eq!(
+            rendered.buffer[(hint_x, new_session.y + 1)].fg,
+            Theme::default().drag
+        );
         assert_eq!(
             rendered.buffer[(new_session.x + 2, new_session.y + 1)].symbol(),
             "+"
@@ -1056,11 +1129,11 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 rail_item_background(rendered.buffer, &targets, main_session),
-                RAIL
+                Theme::default().rail
             );
             assert_eq!(
                 rail_item_left_border(rendered.buffer, &targets, main_session).fg,
-                RAIL_ROLE_BORDER
+                Theme::default().rail_role_border
             );
             assert_eq!(
                 rail_item_left_border(rendered.buffer, &targets, main_session).symbol(),
@@ -1068,7 +1141,7 @@ mod tests {
             );
             assert_eq!(
                 rail_item_background(rendered.buffer, &targets, drawer_session),
-                RAIL
+                Theme::default().rail
             );
         }
 
@@ -1083,11 +1156,11 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 rail_item_background(rendered.buffer, &targets, main_session),
-                RAIL
+                Theme::default().rail
             );
             assert_eq!(
                 rail_item_left_border(rendered.buffer, &targets, main_session).fg,
-                RAIL_ROLE_BORDER
+                Theme::default().rail_role_border
             );
             assert_eq!(
                 rail_item_left_border(rendered.buffer, &targets, main_session).symbol(),
@@ -1095,11 +1168,11 @@ mod tests {
             );
             assert_eq!(
                 rail_item_background(rendered.buffer, &targets, drawer_session),
-                RAIL
+                Theme::default().rail
             );
             assert_eq!(
                 rail_item_right_border(rendered.buffer, &targets, drawer_session).fg,
-                RAIL_ROLE_BORDER
+                Theme::default().rail_role_border
             );
             assert_eq!(
                 rail_item_right_border(rendered.buffer, &targets, drawer_session).symbol(),
@@ -1115,17 +1188,28 @@ mod tests {
 
         let rendered = terminal
             .draw(|frame| {
-                render_rail_item(frame, frame.area(), "P", TEXT, RailRole::Main, true, None);
+                render_rail_item(
+                    &Theme::default(),
+                    frame,
+                    frame.area(),
+                    RailItem {
+                        glyph: "P",
+                        foreground: Theme::default().text,
+                        role: RailRole::Main,
+                        dragging: true,
+                        attention: None,
+                    },
+                );
             })
             .unwrap();
         let glyph = &rendered.buffer[(2, 1)];
         for y in 0..3 {
             let edge = &rendered.buffer[(0, y)];
             assert_eq!(edge.symbol(), IDLE_BORDER_GLYPH);
-            assert_eq!(edge.fg, DRAG);
-            assert_eq!(edge.bg, DRAG_SURFACE);
+            assert_eq!(edge.fg, Theme::default().drag);
+            assert_eq!(edge.bg, Theme::default().drag_surface);
         }
-        assert_eq!(glyph.bg, DRAG_SURFACE);
+        assert_eq!(glyph.bg, Theme::default().drag_surface);
     }
 
     #[test]
@@ -1141,7 +1225,10 @@ mod tests {
         let bright = terminal
             .draw(|frame| targets = render(frame, &app, &AgentIcons::disabled(), now).hit_targets)
             .unwrap();
-        assert_eq!(rail_item_background(bright.buffer, &targets, 0), ATTENTION);
+        assert_eq!(
+            rail_item_background(bright.buffer, &targets, 0),
+            Theme::default().attention
+        );
         let tab = targets
             .iter()
             .find_map(|target| match target {
@@ -1149,7 +1236,7 @@ mod tests {
                 _ => None,
             })
             .expect("first tab target");
-        assert_eq!(bright.buffer[(tab.x, tab.y)].bg, ATTENTION);
+        assert_eq!(bright.buffer[(tab.x, tab.y)].bg, Theme::default().attention);
 
         let dim = terminal
             .draw(|frame| {
@@ -1164,9 +1251,12 @@ mod tests {
             .unwrap();
         assert_eq!(
             rail_item_background(dim.buffer, &targets, 0),
-            blend_rgb(RAIL, ATTENTION, 0.45)
+            blend_rgb(Theme::default().rail, Theme::default().attention, 0.45)
         );
-        assert_ne!(rail_item_background(dim.buffer, &targets, 0), ATTENTION);
+        assert_ne!(
+            rail_item_background(dim.buffer, &targets, 0),
+            Theme::default().attention
+        );
     }
 
     #[test]
@@ -1179,12 +1269,13 @@ mod tests {
 
         assert_eq!(
             attention_background(
-                RAIL,
+                Theme::default().rail,
                 now,
                 now + Duration::from_millis(800),
                 app.terminal_focused(),
+                &Theme::default(),
             ),
-            ATTENTION
+            Theme::default().attention
         );
         assert!(attention_is_visible(&app, Rect::new(0, 0, 100, 30)));
     }

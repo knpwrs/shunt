@@ -2,12 +2,14 @@ use std::io::{self, Read, Write};
 
 use bincode::config::{Configuration, Limit};
 use ratatui::crossterm::event::{Event, KeyEvent};
+
+use crate::keys::ClientKeys;
 use serde::{Serialize, de::DeserializeOwned};
 
 // Bumped only when the wire format changes, never for ordinary releases. The socket directory
 // carries this number, so a client can only reach a server it is able to speak to, and rebuilding
 // Shunt keeps working against a running server for as long as the messages below hold still.
-pub(crate) const CONTRACT_VERSION: u32 = 2;
+pub(crate) const CONTRACT_VERSION: u32 = 3;
 
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
@@ -52,6 +54,9 @@ pub(crate) enum ClientMessage {
 pub(crate) enum ServerMessage {
     Attached {
         server_version: String,
+        /// The prefix and the keys the client resolves itself, so that configuration is read in one
+        /// place and the two processes cannot disagree about it.
+        keys: ClientKeys,
     },
     Rejected(String),
     /// Rendered bytes for the client to copy to its stdout.

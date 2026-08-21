@@ -18,6 +18,7 @@ interprocess = "2.4.3"
 serde = { version = "1.0.229", features = ["derive"] }
 bincode = { version = "2", features = ["serde"] }
 crossterm = { version = "0.29", features = ["serde"] }
+toml = "1.1.4"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -28,6 +28,10 @@ pub(crate) struct SessionArgs {
     /// Directory holding session sockets, overriding the default runtime location
     #[arg(long, global = true, value_name = "PATH")]
     pub(crate) socket_dir: Option<PathBuf>,
+
+    /// Configuration file to read instead of the one under $XDG_CONFIG_HOME
+    #[arg(long, global = true, value_name = "PATH")]
+    pub(crate) config: Option<PathBuf>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -51,6 +55,10 @@ impl Cli {
     pub(crate) fn socket_dir(&self) -> Option<&PathBuf> {
         self.session.socket_dir.as_ref()
     }
+
+    pub(crate) fn config(&self) -> Option<&PathBuf> {
+        self.session.config.as_ref()
+    }
 }
 
 #[cfg(test)]
@@ -70,6 +78,7 @@ mod tests {
         assert!(cli.command.is_none());
         assert_eq!(cli.session.session, DEFAULT_SESSION);
         assert!(cli.socket_dir().is_none());
+        assert!(cli.config().is_none());
     }
 
     #[test]
@@ -83,6 +92,13 @@ mod tests {
             let cli = Cli::parse_from(arguments);
             assert_eq!(cli.session.session, expected);
         }
+    }
+
+    #[test]
+    fn the_config_path_can_be_overridden() {
+        let cli = Cli::parse_from(["shunt", "--config", "/tmp/shunt.toml"]);
+
+        assert_eq!(cli.config(), Some(&PathBuf::from("/tmp/shunt.toml")));
     }
 
     #[test]
