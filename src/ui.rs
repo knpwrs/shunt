@@ -779,6 +779,7 @@ mod tests {
     }
     #[test]
     fn focused_shell_controls_terminal_cursor_visibility() {
+        crate::session::silence_spawned_shells();
         let app = App::new(ViewportSize::new(29, 95), EventSender::disconnected())
             .expect("spawn shell for cursor visibility test");
         let backend = TestBackend::new(100, 30);
@@ -810,6 +811,7 @@ mod tests {
 
     #[test]
     fn only_the_focused_pane_owns_the_terminal_cursor() {
+        crate::session::silence_spawned_shells();
         let mut app = App::new(ViewportSize::new(29, 95), EventSender::disconnected())
             .expect("spawn main shell for cursor test");
         open_drawer(&mut app);

@@ -601,7 +601,40 @@ fn kill_session_processes(session_id: libc::pid_t) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests that render a pane inject escape sequences straight into the parser. A real shell
+    /// writes its prompt into that same parser from its reader thread, which would race the
+    /// injection and move the cursor out from under the assertion. Setting this swaps the shell for
+    /// a program that says nothing at all, so the parser only ever holds what the test put there.
+    ///
+    /// The test harness gives every test its own thread, so this cannot leak into a test running
+    /// alongside it.
+    static SILENT_SHELL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn silence_spawned_shells() {
+    SILENT_SHELL.set(true);
+}
+
+#[cfg(test)]
+fn silent_shell_requested() -> bool {
+    SILENT_SHELL.get()
+}
+
+/// Stays alive holding the pty open, and writes nothing unless written to.
+#[cfg(all(test, unix))]
+fn silent_command() -> CommandBuilder {
+    CommandBuilder::new("/bin/cat")
+}
+
 fn shell_command() -> CommandBuilder {
+    #[cfg(all(test, unix))]
+    if silent_shell_requested() {
+        return silent_command();
+    }
+
     #[cfg(all(test, unix))]
     let command = CommandBuilder::new("/bin/sh");
     #[cfg(all(test, windows))]
