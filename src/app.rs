@@ -493,6 +493,18 @@ impl App {
                 ShortcutAction::NewSession
             };
         }
+        // Rename is also reachable as a prefix command; this is the same action under the Option
+        // scheme the rest of the shortcuts use.
+        if character == ',' {
+            if key.kind != KeyEventKind::Press {
+                return ShortcutAction::Consumed;
+            }
+            return if self.begin_tab_rename() {
+                ShortcutAction::Redraw
+            } else {
+                ShortcutAction::Consumed
+            };
+        }
         if character == 't' {
             if key.kind != KeyEventKind::Press {
                 return ShortcutAction::Consumed;
@@ -1317,6 +1329,47 @@ mod tests {
         for character in text.chars() {
             app.handle_shortcut_key(press(KeyCode::Char(character)), Instant::now());
         }
+    }
+
+    #[test]
+    fn option_comma_opens_a_rename() {
+        let mut app = test_app();
+
+        let action = app.handle_shortcut_key(
+            KeyEvent::new_with_kind(KeyCode::Char(','), KeyModifiers::ALT, KeyEventKind::Press),
+            Instant::now(),
+        );
+
+        assert_eq!(action, ShortcutAction::Redraw);
+        assert_eq!(
+            app.renaming_tab(),
+            Some((0, app.tabs[0].title.as_str())),
+            "the editor starts out holding the current name"
+        );
+    }
+
+    // Without Option it is ordinary punctuation and belongs to the shell.
+    #[test]
+    fn an_unmodified_comma_reaches_the_shell() {
+        let mut app = test_app();
+
+        let action = app.handle_shortcut_key(press(KeyCode::Char(',')), Instant::now());
+
+        assert_eq!(action, ShortcutAction::Forward);
+        assert!(app.renaming_tab().is_none());
+    }
+
+    #[test]
+    fn only_a_press_of_option_comma_opens_a_rename() {
+        let mut app = test_app();
+
+        let action = app.handle_shortcut_key(
+            KeyEvent::new_with_kind(KeyCode::Char(','), KeyModifiers::ALT, KeyEventKind::Release),
+            Instant::now(),
+        );
+
+        assert_eq!(action, ShortcutAction::Consumed);
+        assert!(app.renaming_tab().is_none());
     }
 
     #[test]

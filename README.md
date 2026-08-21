@@ -26,14 +26,14 @@ shunt server -t work       # run a session server in the foreground
 | Prefix command | Action |
 | --- | --- |
 | `Ctrl-G` `d` | Detach, leaving the shells running |
-| `Ctrl-G` `,` | Rename the current tab |
+| `Ctrl-G` `,` | Rename the current tab, same as `Option-,` |
 | `Ctrl-G` `Ctrl-G` | Send a literal `Ctrl-G` to the focused shell |
 
 An unrecognised prefix command is dropped rather than passed through. After detaching, the server keeps running and `shunt attach` puts you back. One client is attached at a time: a new attach displaces the previous one.
 
 ## Renaming a tab
 
-`Ctrl-G` `,` edits the name in place, inside the tab itself, and the tab grows as you type. The editor starts out holding the current name.
+`Option-,` or `Ctrl-G` `,` edits the name in place, inside the tab itself, and the tab grows as you type. The editor starts out holding the current name.
 
 | Key | Action |
 | --- | --- |
@@ -56,6 +56,7 @@ Shunt intercepts the shortcuts below. Other keyboard input goes to the focused s
 | --- | --- |
 | `Option-N` | Create a shell in the current tab |
 | `Option-Shift-N` | Create a tab |
+| `Option-,` | Rename the current tab |
 | `Option-1` through `Option-9` | Select a tab by its bottom-bar position |
 | `Option-[` / `Option-]` | Select the previous or next tab, with wrapping |
 | `Option-{` / `Option-}` | Move the current tab left or right, with wrapping |
