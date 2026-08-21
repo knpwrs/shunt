@@ -1,19 +1,30 @@
 use std::{
     io,
-    sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError},
+    sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError},
     time::{Duration, Instant},
 };
 
 use ratatui::crossterm::event::{Event, MouseButton, MouseEventKind};
 
-use crate::session::SessionId;
+use crate::{
+    protocol::{ClientCapabilities, ClientViewport, ServerMessage},
+    session::SessionId,
+};
 
 pub(crate) const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 const MAX_COALESCED_DRAGS: usize = 256;
 
 #[derive(Debug)]
 pub(crate) enum AppEvent {
-    Terminal(io::Result<Event>),
+    /// A terminal event forwarded by the attached client. The server decides what it means, so
+    /// keybindings stay next to the code that renders their effect.
+    Input(Event),
+    ClientAttached {
+        viewport: ClientViewport,
+        capabilities: ClientCapabilities,
+        output: SyncSender<ServerMessage>,
+    },
+    ClientDetached,
     PtyDirty(SessionId),
     AttentionRequested(SessionId),
     ProcessChanged,
@@ -23,8 +34,27 @@ pub(crate) enum AppEvent {
 pub(crate) struct EventSender(Sender<AppEvent>);
 
 impl EventSender {
-    pub(crate) fn terminal(&self, event: io::Result<Event>) -> bool {
-        self.0.send(AppEvent::Terminal(event)).is_ok()
+    pub(crate) fn input(&self, event: Event) -> bool {
+        self.0.send(AppEvent::Input(event)).is_ok()
+    }
+
+    pub(crate) fn client_attached(
+        &self,
+        viewport: ClientViewport,
+        capabilities: ClientCapabilities,
+        output: SyncSender<ServerMessage>,
+    ) -> bool {
+        self.0
+            .send(AppEvent::ClientAttached {
+                viewport,
+                capabilities,
+                output,
+            })
+            .is_ok()
+    }
+
+    pub(crate) fn client_detached(&self) {
+        let _ = self.0.send(AppEvent::ClientDetached);
     }
 
     pub(crate) fn pty_dirty(&self, session: SessionId) {
@@ -108,7 +138,7 @@ impl EventQueue {
 fn is_left_drag(event: &AppEvent) -> bool {
     matches!(
         event,
-        AppEvent::Terminal(Ok(Event::Mouse(mouse)))
+        AppEvent::Input(Event::Mouse(mouse))
             if matches!(mouse.kind, MouseEventKind::Drag(MouseButton::Left))
     )
 }
@@ -187,31 +217,30 @@ mod tests {
     fn queued_left_drags_keep_the_latest_position_before_release() {
         let (mut queue, sender) = EventQueue::new();
         let drag = |column| {
-            Ok(Event::Mouse(MouseEvent {
+            Event::Mouse(MouseEvent {
                 kind: MouseEventKind::Drag(MouseButton::Left),
                 column,
                 row: 10,
                 modifiers: KeyModifiers::NONE,
-            }))
+            })
         };
-        sender.terminal(drag(20));
-        sender.terminal(drag(30));
-        sender.terminal(drag(40));
-        sender.terminal(Ok(Event::Mouse(MouseEvent {
+        sender.input(drag(20));
+        sender.input(drag(30));
+        sender.input(drag(40));
+        sender.input(Event::Mouse(MouseEvent {
             kind: MouseEventKind::Up(MouseButton::Left),
             column: 40,
             row: 10,
             modifiers: KeyModifiers::NONE,
-        })));
+        }));
 
-        let Some(AppEvent::Terminal(Ok(Event::Mouse(drag)))) =
-            queue.recv_timeout(Duration::ZERO).unwrap()
+        let Some(AppEvent::Input(Event::Mouse(drag))) = queue.recv_timeout(Duration::ZERO).unwrap()
         else {
             panic!("expected latest drag");
         };
         assert_eq!(drag.column, 40);
 
-        let Some(AppEvent::Terminal(Ok(Event::Mouse(release)))) =
+        let Some(AppEvent::Input(Event::Mouse(release))) =
             queue.recv_timeout(Duration::ZERO).unwrap()
         else {
             panic!("expected release after drag");

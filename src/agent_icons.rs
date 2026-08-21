@@ -1,12 +1,13 @@
 use std::env;
 
+use crate::protocol::ClientCapabilities;
 use image::{DynamicImage, ImageFormat, imageops};
 use ratatui::{
     Frame,
     layout::{Rect, Size},
 };
 use ratatui_image::{
-    Image as TerminalImage, Resize,
+    FontSize, Image as TerminalImage, Resize,
     picker::{Picker, ProtocolType},
     protocol::Protocol,
 };
@@ -93,18 +94,56 @@ pub(crate) struct AgentIcons {
     protocols: Option<Vec<AgentIconProtocols>>,
 }
 
+/// Asks the terminal on stdio what it can do. Only a client has a terminal to ask, so the answer
+/// travels to the server in the attach message.
+pub(crate) fn detect_capabilities() -> ClientCapabilities {
+    let unsupported = ClientCapabilities {
+        kitty_graphics: false,
+        font_width: 0,
+        font_height: 0,
+    };
+    if inside_tmux() {
+        return unsupported;
+    }
+    let Ok(picker) = Picker::from_query_stdio() else {
+        return unsupported;
+    };
+    if picker.protocol_type() != ProtocolType::Kitty {
+        return unsupported;
+    }
+    let font_size = picker.font_size();
+    ClientCapabilities {
+        kitty_graphics: true,
+        font_width: font_size.width,
+        font_height: font_size.height,
+    }
+}
+
 impl AgentIcons {
-    pub(crate) fn detect() -> Self {
-        if inside_tmux() {
+    /// Rebuilds the encoded icons for a newly attached client. This runs per attach rather than
+    /// once per server: the Kitty protocol addresses images by an id held by the terminal, and a
+    /// detach leaves those ids behind.
+    pub(crate) fn for_client(capabilities: ClientCapabilities) -> Self {
+        // A server started inside tmux would encode tmux passthrough into every image, which the
+        // client's terminal would then have to be inside tmux to read. Trusting the client's report
+        // over the server's stale environment is not possible here, so refuse instead.
+        // A zero cell size would divide by zero while padding icons to the cell aspect ratio.
+        if !capabilities.kitty_graphics
+            || capabilities.font_width == 0
+            || capabilities.font_height == 0
+            || inside_tmux()
+        {
             return Self::disabled();
         }
 
-        let Ok(picker) = Picker::from_query_stdio() else {
-            return Self::disabled();
-        };
-        if picker.protocol_type() != ProtocolType::Kitty {
-            return Self::disabled();
-        }
+        // `from_fontsize` is deprecated in favour of querying stdio, which a server cannot do. The
+        // client already did the querying, and this is the only way to accept its answer.
+        #[allow(deprecated)]
+        let mut picker = Picker::from_fontsize(FontSize::new(
+            capabilities.font_width,
+            capabilities.font_height,
+        ));
+        picker.set_protocol_type(ProtocolType::Kitty);
 
         let protocols = AgentIcon::ALL
             .into_iter()
