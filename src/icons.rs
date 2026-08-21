@@ -2,7 +2,7 @@ use std::path::Path;
 
 use ratatui::style::Color;
 
-use crate::nerd_font;
+use crate::{agent_icons::AgentIcon, nerd_font};
 
 pub(crate) const FALLBACK: &str = "\u{e795}";
 pub(crate) const DEFAULT_COLOR: Color = Color::Rgb(184, 192, 204);
@@ -11,6 +11,7 @@ pub(crate) const DEFAULT_COLOR: Color = Color::Rgb(184, 192, 204);
 pub(crate) struct ProcessIcon {
     pub(crate) glyph: &'static str,
     pub(crate) color: Color,
+    pub(crate) agent: Option<AgentIcon>,
 }
 
 pub(crate) fn for_process(process: &str) -> ProcessIcon {
@@ -23,6 +24,7 @@ pub(crate) fn for_process(process: &str) -> ProcessIcon {
     ProcessIcon {
         glyph,
         color: color_for_process(&key),
+        agent: agent_icon(&key),
     }
 }
 
@@ -141,6 +143,25 @@ fn versioned_application(process: &str) -> Option<(&'static str, &'static str)> 
         .copied()
 }
 
+fn agent_icon(process: &str) -> Option<AgentIcon> {
+    Some(match process {
+        "aider" | "aiderchat" => AgentIcon::Aider,
+        "amp" => AgentIcon::Amp,
+        "claude" | "claudecode" => AgentIcon::Claude,
+        "codex" | "codexcli" => AgentIcon::Codex,
+        "copilot" | "githubcopilotcli" => AgentIcon::Copilot,
+        "crush" => AgentIcon::Crush,
+        "cursor" | "cursoragent" => AgentIcon::Cursor,
+        "droid" => AgentIcon::Droid,
+        "gemini" | "geminicli" => AgentIcon::Gemini,
+        "goose" => AgentIcon::Goose,
+        "kiro" | "kirocli" => AgentIcon::Kiro,
+        "omp" => AgentIcon::Omp,
+        "opencode" => AgentIcon::OpenCode,
+        _ => return None,
+    })
+}
+
 fn color_for_process(process: &str) -> Color {
     let process = versioned_application(process)
         .map(|(application, _)| application)
@@ -152,6 +173,20 @@ fn color_for_process(process: &str) -> Color {
         "pwsh" | "powershell" => Color::Rgb(83, 145, 254),
         "cmd" => Color::Rgb(204, 210, 220),
         "sh" | "dash" | "ksh" | "nu" | "nushell" | "xonsh" => Color::Rgb(148, 163, 184),
+
+        "aider" | "aiderchat" => Color::Rgb(20, 176, 20),
+        "amp" => Color::Rgb(226, 232, 216),
+        "claude" | "claudecode" => Color::Rgb(217, 119, 87),
+        "codex" | "codexcli" => Color::Rgb(116, 170, 156),
+        "copilot" | "githubcopilotcli" => Color::Rgb(167, 139, 250),
+        "crush" => Color::Rgb(255, 94, 219),
+        "cursor" | "cursoragent" => Color::Rgb(228, 232, 238),
+        "droid" => Color::Rgb(228, 232, 238),
+        "gemini" | "geminicli" => Color::Rgb(142, 117, 178),
+        "goose" => Color::Rgb(228, 232, 238),
+        "kiro" | "kirocli" => Color::Rgb(139, 77, 255),
+        "omp" => Color::Rgb(249, 115, 22),
+        "opencode" => Color::Rgb(228, 232, 238),
 
         "vi" | "vim" | "kak" | "kakoune" => Color::Rgb(1, 152, 51),
         "nvim" | "neovim" => Color::Rgb(87, 171, 90),
@@ -285,10 +320,35 @@ mod tests {
     }
 
     #[test]
+    fn popular_cli_agents_select_embedded_icons() {
+        let agents = [
+            ("aider", AgentIcon::Aider),
+            ("amp", AgentIcon::Amp),
+            ("/opt/homebrew/bin/claude", AgentIcon::Claude),
+            ("claude-code", AgentIcon::Claude),
+            ("codex", AgentIcon::Codex),
+            ("github-copilot-cli", AgentIcon::Copilot),
+            ("crush", AgentIcon::Crush),
+            ("cursor-agent", AgentIcon::Cursor),
+            ("droid", AgentIcon::Droid),
+            ("gemini-cli", AgentIcon::Gemini),
+            ("goose", AgentIcon::Goose),
+            ("kiro-cli", AgentIcon::Kiro),
+            ("omp", AgentIcon::Omp),
+            ("opencode", AgentIcon::OpenCode),
+        ];
+
+        for (process, expected) in agents {
+            assert_eq!(for_process(process).agent, Some(expected), "{process}");
+        }
+    }
+
+    #[test]
     fn unknown_processes_use_neutral_terminal_treatment() {
         let icon = for_process("a-tool-without-a-nerd-font-glyph");
         assert_eq!(icon.glyph, FALLBACK);
         assert_eq!(icon.color, DEFAULT_COLOR);
+        assert_eq!(icon.agent, None);
     }
 
     #[test]

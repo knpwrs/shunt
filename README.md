@@ -8,7 +8,7 @@ Run it from the repository:
 cargo run --release
 ```
 
-Set your terminal font to a Nerd Font so the rail icons render correctly.
+Set your terminal font to a Nerd Font for general rail icons. Claude Code, Codex, OMP, Gemini CLI, OpenCode, Aider, Goose, Amp, Crush, Droid, Kiro, GitHub Copilot CLI, and Cursor Agent use embedded icons when the outer terminal supports Kitty graphics; Shunt falls back to glyphs otherwise and while running under tmux.
 
 ## Keyboard shortcuts
 

@@ -10,6 +10,7 @@ use ratatui::{
 use tui_term::widget::{Cursor, PseudoTerminal, Screen as TerminalScreen};
 
 use crate::{
+    agent_icons::{self, AgentIcons},
     app::{App, RAIL_SHORTCUT_HINTS, RAIL_WIDTH},
     session::ViewportSize,
 };
@@ -74,7 +75,12 @@ pub(crate) struct RenderedFrame {
     pub(crate) cursor_position: Option<Position>,
 }
 
-pub(crate) fn render(frame: &mut Frame<'_>, app: &App, now: Instant) -> RenderedFrame {
+pub(crate) fn render(
+    frame: &mut Frame<'_>,
+    app: &App,
+    agent_icons: &AgentIcons,
+    now: Instant,
+) -> RenderedFrame {
     let area = frame.area();
     let [content, tab_bar] =
         Layout::vertical([Constraint::Fill(1), Constraint::Length(TAB_BAR_HEIGHT)]).areas(area);
@@ -149,7 +155,7 @@ pub(crate) fn render(frame: &mut Frame<'_>, app: &App, now: Instant) -> Rendered
     if let Some(drawer_bottom) = drawer_bottom {
         frame.render_widget(Block::new().style(Style::new().bg(CHROME)), drawer_bottom);
     }
-    targets.extend(render_rail(frame, app, rail, now));
+    targets.extend(render_rail(frame, app, agent_icons, rail, now));
     let cursor_position = focused_cursor_position(area, app);
     if let Some(position) = cursor_position {
         frame.set_cursor_position(position);
@@ -436,7 +442,13 @@ fn render_tabs(frame: &mut Frame<'_>, app: &App, area: Rect, now: Instant) -> Ve
     targets
 }
 
-fn render_rail(frame: &mut Frame<'_>, app: &App, area: Rect, now: Instant) -> Vec<HitTarget> {
+fn render_rail(
+    frame: &mut Frame<'_>,
+    app: &App,
+    agent_icons: &AgentIcons,
+    area: Rect,
+    now: Instant,
+) -> Vec<HitTarget> {
     frame.render_widget(
         Block::new()
             .borders(Borders::LEFT)
@@ -487,9 +499,16 @@ fn render_rail(frame: &mut Frame<'_>, app: &App, area: Rect, now: Instant) -> Ve
         let attention = session
             .attention_since()
             .map(|since| attention_background(RAIL, since, now, app.terminal_focused()));
+        let agent = icon
+            .agent
+            .filter(|_| !session.is_finished() && agent_icons.is_enabled());
+        let glyph = if agent.is_some() { "" } else { icon.glyph };
         render_rail_item(
-            frame, item_area, icon.glyph, foreground, role, dragging, attention,
+            frame, item_area, glyph, foreground, role, dragging, attention,
         );
+        if let Some(agent) = agent {
+            agent_icons.render(frame, agent, rail_agent_icon_area(item_area, role));
+        }
         if app.shortcut_hints_visible() && index < RAIL_SHORTCUT_HINTS.len() {
             render_rail_hint(frame, item_area, RAIL_SHORTCUT_HINTS[index]);
         }
@@ -512,6 +531,27 @@ fn render_rail(frame: &mut Frame<'_>, app: &App, area: Rect, now: Instant) -> Ve
     targets.push(HitTarget::SessionRail { area });
 
     targets
+}
+
+fn rail_agent_icon_area(area: Rect, role: RailRole) -> Rect {
+    let border_width = if role == RailRole::Drawer { 2 } else { 1 };
+    let content_width = area.width.saturating_sub(border_width);
+    let preferred_width = if role == RailRole::Drawer {
+        agent_icons::BORDERED_WIDTH
+    } else {
+        agent_icons::WIDTH
+    };
+    let width = preferred_width.min(content_width);
+    let height = agent_icons::HEIGHT.min(area.height);
+    Rect::new(
+        area.x
+            .saturating_add(area.width.min(1))
+            .saturating_add(content_width.saturating_sub(width) / 2),
+        area.y
+            .saturating_add(area.height.saturating_sub(height) / 2),
+        width,
+        height,
+    )
 }
 
 fn render_rail_hint(frame: &mut Frame<'_>, rail_item_area: Rect, hint: &'static str) {
@@ -648,7 +688,9 @@ mod tests {
         let mut targets = Vec::new();
 
         terminal
-            .draw(|frame| targets = render(frame, &app, Instant::now()).hit_targets)
+            .draw(|frame| {
+                targets = render(frame, &app, &AgentIcons::disabled(), Instant::now()).hit_targets
+            })
             .unwrap();
 
         assert!(targets.contains(&HitTarget::MainPane {
@@ -675,7 +717,7 @@ mod tests {
             .process(b"\x1b[2J\x1b[5;6H\x1b[?25l");
         terminal
             .draw(|frame| {
-                let _ = render(frame, &app, Instant::now());
+                let _ = render(frame, &app, &AgentIcons::disabled(), Instant::now());
             })
             .unwrap();
         assert!(!terminal.backend().cursor_visible());
@@ -686,7 +728,7 @@ mod tests {
             .process(b"\x1b[?25h");
         terminal
             .draw(|frame| {
-                let _ = render(frame, &app, Instant::now());
+                let _ = render(frame, &app, &AgentIcons::disabled(), Instant::now());
             })
             .unwrap();
         assert!(terminal.backend().cursor_visible());
@@ -706,7 +748,7 @@ mod tests {
 
         let rendered = terminal
             .draw(|frame| {
-                let _ = render(frame, &app, Instant::now());
+                let _ = render(frame, &app, &AgentIcons::disabled(), Instant::now());
             })
             .unwrap();
 
@@ -723,6 +765,19 @@ mod tests {
         assert!(contains(area, 6, 8));
         assert!(!contains(area, 7, 8));
         assert!(!contains(area, 6, 9));
+    }
+
+    #[test]
+    fn agent_icons_are_centered_after_the_rail_border() {
+        let area = Rect::new(10, 20, 5, 3);
+        assert_eq!(
+            rail_agent_icon_area(area, RailRole::Main),
+            Rect::new(11, 20, 4, 3)
+        );
+        assert_eq!(
+            rail_agent_icon_area(area, RailRole::Drawer),
+            Rect::new(11, 20, 3, 3)
+        );
     }
 
     #[test]
@@ -807,7 +862,9 @@ mod tests {
         let mut targets = Vec::new();
 
         let rendered = terminal
-            .draw(|frame| targets = render(frame, &app, Instant::now()).hit_targets)
+            .draw(|frame| {
+                targets = render(frame, &app, &AgentIcons::disabled(), Instant::now()).hit_targets
+            })
             .unwrap();
 
         for (index, expected) in TAB_HINTS.iter().take(2).enumerate() {
@@ -901,7 +958,10 @@ mod tests {
 
         {
             let rendered = terminal
-                .draw(|frame| targets = render(frame, &app, Instant::now()).hit_targets)
+                .draw(|frame| {
+                    targets =
+                        render(frame, &app, &AgentIcons::disabled(), Instant::now()).hit_targets
+                })
                 .unwrap();
             assert_eq!(
                 rail_item_background(rendered.buffer, &targets, main_session),
@@ -925,7 +985,10 @@ mod tests {
         assert!(app.drawer_is_visible());
         {
             let rendered = terminal
-                .draw(|frame| targets = render(frame, &app, Instant::now()).hit_targets)
+                .draw(|frame| {
+                    targets =
+                        render(frame, &app, &AgentIcons::disabled(), Instant::now()).hit_targets
+                })
                 .unwrap();
             assert_eq!(
                 rail_item_background(rendered.buffer, &targets, main_session),
@@ -985,7 +1048,7 @@ mod tests {
         let mut targets = Vec::new();
 
         let bright = terminal
-            .draw(|frame| targets = render(frame, &app, now).hit_targets)
+            .draw(|frame| targets = render(frame, &app, &AgentIcons::disabled(), now).hit_targets)
             .unwrap();
         assert_eq!(rail_item_background(bright.buffer, &targets, 0), ATTENTION);
         let tab = targets
@@ -999,7 +1062,13 @@ mod tests {
 
         let dim = terminal
             .draw(|frame| {
-                targets = render(frame, &app, now + Duration::from_millis(800)).hit_targets;
+                targets = render(
+                    frame,
+                    &app,
+                    &AgentIcons::disabled(),
+                    now + Duration::from_millis(800),
+                )
+                .hit_targets;
             })
             .unwrap();
         assert_eq!(
@@ -1038,7 +1107,7 @@ mod tests {
 
         let rendered = terminal
             .draw(|frame| {
-                let _ = render(frame, &app, Instant::now());
+                let _ = render(frame, &app, &AgentIcons::disabled(), Instant::now());
             })
             .unwrap();
 

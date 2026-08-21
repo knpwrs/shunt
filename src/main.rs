@@ -1,6 +1,7 @@
 #[cfg(target_os = "ios")]
 compile_error!("Shunt does not support iOS");
 
+mod agent_icons;
 mod app;
 mod icons;
 mod input;
@@ -21,6 +22,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use agent_icons::AgentIcons;
 use app::{App, ShortcutAction};
 #[cfg(windows)]
 use ratatui::crossterm::event::{DisableMouseCapture, EnableMouseCapture};
@@ -136,13 +138,14 @@ fn main() -> io::Result<()> {
             return Err(error);
         }
     };
+    let agent_icons = AgentIcons::detect();
     if let Err(error) = enable_terminal_features() {
         let _ = disable_terminal_features();
         ratatui::restore();
         return Err(error);
     }
 
-    let run_result = run(&mut terminal, &shutdown);
+    let run_result = run(&mut terminal, &agent_icons, &shutdown);
     let chrome_result = disable_terminal_features();
     let restore_result = ratatui::try_restore();
 
@@ -151,7 +154,11 @@ fn main() -> io::Result<()> {
     restore_result
 }
 
-fn run(terminal: &mut DefaultTerminal, shutdown: &AtomicBool) -> io::Result<()> {
+fn run(
+    terminal: &mut DefaultTerminal,
+    agent_icons: &AgentIcons,
+    shutdown: &AtomicBool,
+) -> io::Result<()> {
     let initial = terminal.size()?;
     let mut screen = Rect::new(0, 0, initial.width, initial.height);
     let initial_viewport = ui::viewport_size(screen);
@@ -199,7 +206,7 @@ fn run(terminal: &mut DefaultTerminal, shutdown: &AtomicBool) -> io::Result<()> 
             let sync = SyncOutputGuard::begin()?;
             let mut cursor_position = None;
             let completed = terminal.draw(|frame| {
-                let rendered = ui::render(frame, &app, now);
+                let rendered = ui::render(frame, &app, agent_icons, now);
                 hit_targets = rendered.hit_targets;
                 cursor_position = rendered.cursor_position;
             })?;
