@@ -5,14 +5,15 @@ use ratatui::{
     layout::{Alignment, Constraint, Layout, Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Paragraph},
+    widgets::{Block, Borders, Clear, Paragraph},
 };
 use tui_term::widget::{Cursor, PseudoTerminal, Screen as TerminalScreen};
 
 use crate::{
     agent_icons::{self, AgentIcons},
-    app::{App, RAIL_WIDTH},
+    app::{App, RAIL_WIDTH, SHIFTED_DIGITS},
     config::Theme,
+    picker::{PanePicker, Row},
     session::ViewportSize,
 };
 
@@ -21,8 +22,17 @@ const RAIL_ITEM_HEIGHT: u16 = 3;
 const ACTION_WIDTH: u16 = 3;
 const ROLE_BORDER_GLYPH: &str = "┃";
 const IDLE_BORDER_GLYPH: &str = "│";
-const TAB_HINTS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
+
 const RENAME_CARET_GLYPH: &str = "▏";
+/// The picker's preferred width, narrowed to fit a small terminal and never drawn below the
+/// minimum, where the columns it needs would collide.
+const PICKER_WIDTH: u16 = 64;
+const PICKER_MIN_WIDTH: u16 = 24;
+const PICKER_MIN_HEIGHT: u16 = 6;
+const PICKER_PROMPT: &str = " > ";
+const PICKER_CURRENT_GLYPH: &str = "●";
+/// A frame around a single editable line: the line, and a border above and below it.
+const PROMPT_HEIGHT: u16 = 3;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RailRole {
@@ -32,14 +42,45 @@ enum RailRole {
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum HitTarget {
-    MainPane { area: Rect },
-    DrawerPane { area: Rect },
-    Tab { index: usize, area: Rect },
-    TabStrip { area: Rect },
-    NewTab { area: Rect },
-    Session { index: usize, area: Rect },
-    NewSession { area: Rect },
-    SessionRail { area: Rect },
+    MainPane {
+        area: Rect,
+    },
+    DrawerPane {
+        area: Rect,
+    },
+    Tab {
+        index: usize,
+        area: Rect,
+    },
+    TabStrip {
+        area: Rect,
+    },
+    NewTab {
+        area: Rect,
+    },
+    Session {
+        index: usize,
+        area: Rect,
+    },
+    NewSession {
+        area: Rect,
+    },
+    SessionRail {
+        area: Rect,
+    },
+    /// The pane picker's frame, which swallows a click rather than letting it reach the pane the
+    /// picker is floating over.
+    Picker {
+        area: Rect,
+    },
+    PickerRow {
+        index: usize,
+        area: Rect,
+    },
+    /// The pane rename's frame, which swallows a click the same way.
+    Prompt {
+        area: Rect,
+    },
 }
 
 impl HitTarget {
@@ -52,6 +93,9 @@ impl HitTarget {
             | Self::NewTab { area }
             | Self::Session { area, .. }
             | Self::SessionRail { area }
+            | Self::Picker { area }
+            | Self::PickerRow { area, .. }
+            | Self::Prompt { area }
             | Self::NewSession { area } => area,
         }
     }
@@ -127,6 +171,14 @@ pub(crate) fn render(
         let tab = app.active_tab();
         let parser = tab.sessions[tab.main_session].parser.read();
         render_terminal(frame, parser.screen(), main);
+        if tab.focused_session_index() == tab.main_session {
+            render_pane_title(
+                frame,
+                &app.theme,
+                tab.sessions[tab.main_session].name(),
+                main,
+            );
+        }
     }
 
     let mut targets = vec![HitTarget::MainPane { area: main }];
@@ -139,8 +191,12 @@ pub(crate) fn render(
             && drawer.height > 0
             && let Some(index) = app.active_tab().drawer_session
         {
-            let parser = app.active_tab().sessions[index].parser.read();
+            let tab = app.active_tab();
+            let parser = tab.sessions[index].parser.read();
             render_terminal(frame, parser.screen(), drawer);
+            if tab.focused_session_index() == index {
+                render_pane_title(frame, &app.theme, tab.sessions[index].name(), drawer);
+            }
         }
         targets.push(HitTarget::DrawerPane { area: drawer });
     }
@@ -153,7 +209,24 @@ pub(crate) fn render(
         );
     }
     targets.extend(render_rail(frame, app, agent_icons, rail, now));
-    let cursor_position = focused_cursor_position(area, app);
+    let mut cursor_position = focused_cursor_position(area, app);
+    // The picker floats over the finished screen, and takes the cursor with it so that it blinks
+    // where the query is being typed rather than in a pane nobody is looking at.
+    // The picker and the pane rename are the same piece of furniture, and never both open.
+    let overlay = match (app.pane_picker(), app.renaming_pane()) {
+        (Some(picker), _) => Some(render_picker(frame, app, picker, area)),
+        (None, Some((buffer, fallback))) => Some(render_pane_rename(
+            frame, &app.theme, buffer, fallback, area,
+        )),
+        (None, None) => None,
+    };
+    if let Some(drawn) = overlay {
+        cursor_position = None;
+        if let Some(drawn) = drawn {
+            targets.splice(0..0, drawn.targets);
+            cursor_position = drawn.caret;
+        }
+    }
     if let Some(position) = cursor_position {
         frame.set_cursor_position(position);
     }
@@ -161,6 +234,34 @@ pub(crate) fn render(
         hit_targets: targets,
         cursor_position,
     }
+}
+
+/// The name a pane was given, drawn over the top of it while it holds the keyboard. A pane that was
+/// never named shows nothing, which is most of them.
+///
+/// The label sits on the pane's first row rather than pushing the shell's output down: reserving a
+/// row would resize the shell every time the focus moved, and reflow a program that was minding its
+/// own business.
+fn render_pane_title(frame: &mut Frame<'_>, theme: &Theme, name: Option<&str>, area: Rect) {
+    let Some(name) = name else {
+        return;
+    };
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let label = format!(" {name} ");
+    let width = u16::try_from(Line::from(label.as_str()).width())
+        .unwrap_or(u16::MAX)
+        .min(area.width);
+    frame.render_widget(
+        Paragraph::new(label).style(
+            Style::new()
+                .fg(theme.chrome)
+                .bg(theme.active)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Rect::new(area.x, area.y, width, 1),
+    );
 }
 
 fn render_terminal(frame: &mut Frame<'_>, screen: &vt100::Screen, area: Rect) {
@@ -229,6 +330,20 @@ pub(crate) fn pane_sizes(area: Rect, app: &App) -> PaneSizes {
         ),
         drawer: ViewportSize::new(rows, drawer_width),
     }
+}
+
+/// The key that selects the rail item at `index`: the select modifier and a bare digit, so only
+/// the first nine items carry a hint.
+fn rail_hint(index: usize) -> Option<char> {
+    let position = u32::try_from(index).ok().filter(|position| *position < 9)?;
+    char::from_digit(position + 1, 10)
+}
+
+/// The key that selects the tab at `index`. Tabs are reached with shift as well, so the hint shows
+/// the character that combination produces, taken from the same table the dispatch matches against
+/// rather than restated here.
+fn tab_hint(index: usize) -> Option<char> {
+    SHIFTED_DIGITS.get(index).copied()
 }
 
 pub(crate) const fn contains(area: Rect, x: u16, y: u16) -> bool {
@@ -411,7 +526,7 @@ fn render_tabs(frame: &mut Frame<'_>, app: &App, area: Rect, now: Instant) -> Ve
                 ),
                 Span::raw(" "),
             ])
-        } else if app.shortcut_hints_visible() && index < TAB_HINTS.len() {
+        } else if let Some(hint) = tab_hint(index).filter(|_| app.shortcut_hints_visible()) {
             let label = tab
                 .title
                 .split_once(' ')
@@ -419,7 +534,7 @@ fn render_tabs(frame: &mut Frame<'_>, app: &App, area: Rect, now: Instant) -> Ve
             Line::from(vec![
                 Span::raw(" "),
                 Span::styled(
-                    TAB_HINTS[index],
+                    hint.to_string(),
                     Style::new()
                         .fg(app.theme.drag)
                         .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
@@ -558,9 +673,9 @@ fn render_rail(
             agent_icons.render(frame, agent, rail_agent_icon_area(item_area, role));
         }
         if app.shortcut_hints_visible()
-            && let Some(letter) = app.rail_letter(index)
+            && let Some(hint) = rail_hint(index)
         {
-            render_rail_hint(frame, item_area, letter, &app.theme);
+            render_rail_hint(frame, item_area, hint, &app.theme);
         }
         targets.push(HitTarget::Session {
             index,
@@ -699,6 +814,366 @@ fn render_rail_item(theme: &Theme, frame: &mut Frame<'_>, area: Rect, item: Rail
             background,
         );
     }
+}
+
+/// What the picker overlay contributed to the frame: the places a click can land, and where the
+/// cursor belongs while the query is being typed.
+struct PickerOverlay {
+    targets: Vec<HitTarget>,
+    caret: Option<Position>,
+}
+
+/// Draws a frame floating over the finished screen and returns it with the area inside it. The
+/// picker and the pane rename share this so the two read as one piece of furniture. Returns nothing
+/// when the terminal is too small to hold one: the caller is still open and still owns the
+/// keyboard, there is simply nowhere to put it.
+fn render_floating_frame(
+    frame: &mut Frame<'_>,
+    theme: &Theme,
+    area: Rect,
+    title: &'static str,
+    wanted_height: u16,
+) -> Option<(Rect, Rect)> {
+    let width = PICKER_WIDTH.min(area.width.saturating_sub(4));
+    if width < PICKER_MIN_WIDTH || area.height < PICKER_MIN_HEIGHT.saturating_add(2) {
+        return None;
+    }
+    let height = wanted_height.clamp(PROMPT_HEIGHT, area.height.saturating_sub(2));
+    // A third of the way down rather than dead centre, which leaves a list room to grow downwards
+    // without the whole frame shifting under the reader as the query narrows it.
+    let frame_area = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 3,
+        width,
+        height,
+    );
+
+    let block = Block::bordered()
+        .border_style(Style::new().fg(theme.muted))
+        .title(Span::styled(
+            title,
+            Style::new().fg(theme.active).add_modifier(Modifier::BOLD),
+        ))
+        .style(Style::new().bg(theme.chrome).fg(theme.text));
+    let inner = block.inner(frame_area);
+    // The frame covers live terminal output, so the cells underneath have to go before it is drawn.
+    frame.render_widget(Clear, frame_area);
+    frame.render_widget(block, frame_area);
+    (inner.width > 0 && inner.height > 0).then_some((frame_area, inner))
+}
+
+/// Draws the pane rename over the finished screen. The rail has no room to edit a name in place the
+/// way a tab does, so the editor floats in the picker's frame instead.
+fn render_pane_rename(
+    frame: &mut Frame<'_>,
+    theme: &Theme,
+    buffer: &str,
+    fallback: &str,
+    area: Rect,
+) -> Option<PickerOverlay> {
+    let (frame_area, inner) =
+        render_floating_frame(frame, theme, area, " name this pane ", PROMPT_HEIGHT)?;
+    let caret = render_prompt_line(
+        frame,
+        theme,
+        buffer,
+        fallback,
+        Rect::new(inner.x, inner.y, inner.width, 1),
+    );
+    Some(PickerOverlay {
+        targets: vec![HitTarget::Prompt { area: frame_area }],
+        caret,
+    })
+}
+
+/// The editable line. An empty buffer shows the name the pane falls back to, so that leaving it
+/// empty reads as a choice rather than as a blank.
+fn render_prompt_line(
+    frame: &mut Frame<'_>,
+    theme: &Theme,
+    buffer: &str,
+    fallback: &str,
+    area: Rect,
+) -> Option<Position> {
+    if area.width == 0 || area.height == 0 {
+        return None;
+    }
+    let prompt = Span::styled(
+        PICKER_PROMPT,
+        Style::new().fg(theme.active).add_modifier(Modifier::BOLD),
+    );
+    let typed = Line::from(vec![prompt.clone(), Span::raw(buffer.to_owned())]);
+    let caret_at = u16::try_from(typed.width()).unwrap_or(u16::MAX);
+    let line = if buffer.is_empty() {
+        Line::from(vec![
+            prompt,
+            Span::styled(
+                fallback.to_owned(),
+                Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),
+            ),
+        ])
+    } else {
+        typed
+    };
+    frame.render_widget(
+        Paragraph::new(line).style(Style::new().fg(theme.text).bg(theme.chrome)),
+        area,
+    );
+    (caret_at < area.width).then(|| Position::new(area.x.saturating_add(caret_at), area.y))
+}
+
+/// Draws the pane picker in a frame floating over the finished screen. Returns nothing when the
+/// terminal is too small to hold one: the picker is still open and still owns the keyboard, there is
+/// simply nowhere to put it.
+fn render_picker(
+    frame: &mut Frame<'_>,
+    app: &App,
+    picker: &PanePicker,
+    area: Rect,
+) -> Option<PickerOverlay> {
+    let rows = u16::try_from(picker.rows().len())
+        .unwrap_or(u16::MAX)
+        .max(1);
+    // The query line, the list, and the frame around the pair.
+    let height = rows.saturating_add(3).max(PICKER_MIN_HEIGHT);
+    let (frame_area, inner) = render_floating_frame(frame, &app.theme, area, " panes ", height)?;
+
+    let [query_area, list_area] =
+        Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(inner);
+    let caret = render_picker_query(frame, app, picker, query_area);
+    let mut targets = render_picker_rows(frame, app, picker, list_area);
+    // Last, so a click on a row is found before the frame that swallows the rest.
+    targets.push(HitTarget::Picker { area: frame_area });
+    Some(PickerOverlay { targets, caret })
+}
+
+fn render_picker_query(
+    frame: &mut Frame<'_>,
+    app: &App,
+    picker: &PanePicker,
+    area: Rect,
+) -> Option<Position> {
+    if area.width == 0 || area.height == 0 {
+        return None;
+    }
+    let style = Style::new().fg(app.theme.text).bg(app.theme.chrome);
+    let line = Line::from(vec![
+        Span::styled(
+            PICKER_PROMPT,
+            Style::new()
+                .fg(app.theme.active)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(picker.query().to_owned()),
+    ]);
+    let used = u16::try_from(line.width()).unwrap_or(u16::MAX);
+    frame.render_widget(Paragraph::new(line).style(style), area);
+    (used < area.width).then(|| Position::new(area.x.saturating_add(used), area.y))
+}
+
+fn render_picker_rows(
+    frame: &mut Frame<'_>,
+    app: &App,
+    picker: &PanePicker,
+    area: Rect,
+) -> Vec<HitTarget> {
+    let mut targets = Vec::new();
+    if area.width == 0 || area.height == 0 {
+        return targets;
+    }
+    if picker.rows().is_empty() {
+        frame.render_widget(
+            Paragraph::new(" no pane matches").style(
+                Style::new()
+                    .fg(app.theme.muted)
+                    .bg(app.theme.chrome)
+                    .add_modifier(Modifier::ITALIC),
+            ),
+            area,
+        );
+        return targets;
+    }
+
+    // The list scrolls only as far as it must to keep the selection in view, so the hierarchy above
+    // it stays put while the selection moves through a tab.
+    let visible = area.height as usize;
+    let selected_row = picker.selected();
+    let first = selected_row.saturating_add(1).saturating_sub(visible);
+    for (offset, row) in picker.rows().iter().enumerate().skip(first).take(visible) {
+        let Ok(down) = u16::try_from(offset - first) else {
+            break;
+        };
+        let row_area = Rect::new(area.x, area.y.saturating_add(down), area.width, 1);
+        let selected = picker.is_selected(offset);
+        match row {
+            Row::Tab { tab } => render_picker_tab(frame, app, picker, *tab, selected, row_area),
+            Row::Pane { index } => {
+                render_picker_pane(frame, app, picker, *index, selected, row_area);
+            }
+        }
+        // Headers are choosable too, so every row is somewhere a click can land.
+        targets.push(HitTarget::PickerRow {
+            index: offset,
+            area: row_area,
+        });
+    }
+    targets
+}
+
+fn render_picker_tab(
+    frame: &mut Frame<'_>,
+    app: &App,
+    picker: &PanePicker,
+    tab: usize,
+    selected: bool,
+    area: Rect,
+) {
+    let background = if selected {
+        app.theme.active
+    } else {
+        app.theme.chrome
+    };
+    // The tab the keyboard is on is marked by weight rather than by a glyph, which would cost the
+    // column that sets the headers apart from the panes indented under them.
+    let base = Style::new()
+        .fg(if selected {
+            app.theme.chrome
+        } else if picker.tab_is_current(tab) {
+            app.theme.text
+        } else {
+            app.theme.muted
+        })
+        .bg(background)
+        .add_modifier(Modifier::BOLD);
+    let accent = if selected {
+        base.add_modifier(Modifier::UNDERLINED)
+    } else {
+        Style::new()
+            .fg(app.theme.drag)
+            .bg(background)
+            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+    };
+    frame.render_widget(Block::new().style(Style::new().bg(background)), area);
+    let mut spans = vec![Span::styled(" ", base)];
+    spans.extend(highlighted(
+        picker.tab_title(tab),
+        picker.tab_matches(tab),
+        base,
+        accent,
+    ));
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(base), area);
+}
+
+fn render_picker_pane(
+    frame: &mut Frame<'_>,
+    app: &App,
+    picker: &PanePicker,
+    index: usize,
+    selected: bool,
+    area: Rect,
+) {
+    let pane = &picker.panes()[index];
+    let candidate = picker.candidate_of(pane);
+    let background = if selected {
+        app.theme.active
+    } else {
+        app.theme.chrome
+    };
+    let foreground = if selected {
+        app.theme.chrome
+    } else if candidate.attention {
+        app.theme.attention
+    } else {
+        app.theme.text
+    };
+    let base = Style::new().fg(foreground).bg(background);
+    let accent = if selected {
+        base.add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+    } else {
+        Style::new()
+            .fg(app.theme.drag)
+            .bg(background)
+            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+    };
+    frame.render_widget(Block::new().style(Style::new().bg(background)), area);
+
+    let marker = if selected {
+        app.theme.chrome
+    } else {
+        app.theme.active
+    };
+    let mut spans = vec![
+        Span::styled(" ", base),
+        Span::styled(
+            if candidate.current {
+                PICKER_CURRENT_GLYPH
+            } else {
+                " "
+            },
+            Style::new().fg(marker).bg(background),
+        ),
+        Span::styled(" ", base),
+        Span::styled(
+            candidate.glyph,
+            if selected {
+                base
+            } else {
+                Style::new().fg(candidate.color).bg(background)
+            },
+        ),
+        Span::styled(" ", base),
+    ];
+    spans.extend(highlighted(
+        &candidate.label,
+        &pane.label_matches,
+        base,
+        accent,
+    ));
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(base), area);
+
+    // Where the pane is showing, in a fixed column at the right. The picker reaches panes that are
+    // running with nothing on screen, so saying which those are is the point.
+    let placement = candidate.placement.label();
+    // One column wider than the word, so it never sits flush against the frame.
+    let placement_width = u16::try_from(placement.len().saturating_add(1)).unwrap_or(u16::MAX);
+    if area.width > placement_width {
+        frame.render_widget(
+            Paragraph::new(placement).style(if selected {
+                base
+            } else {
+                Style::new().fg(app.theme.muted).bg(background)
+            }),
+            Rect::new(
+                area.right().saturating_sub(placement_width),
+                area.y,
+                placement_width,
+                1,
+            ),
+        );
+    }
+}
+
+/// Splits text into spans so that the characters the query matched are drawn in `accent`. Offsets
+/// count characters, which is what skim reports.
+fn highlighted(text: &str, matches: &[usize], base: Style, accent: Style) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let mut run = String::new();
+    let mut run_matched = false;
+    for (index, character) in text.chars().enumerate() {
+        let matched = matches.contains(&index);
+        if matched != run_matched && !run.is_empty() {
+            spans.push(Span::styled(
+                std::mem::take(&mut run),
+                if run_matched { accent } else { base },
+            ));
+        }
+        run_matched = matched;
+        run.push(character);
+    }
+    if !run.is_empty() {
+        spans.push(Span::styled(run, if run_matched { accent } else { base }));
+    }
+    spans
 }
 
 fn paint_rail_border(
@@ -1022,7 +1497,8 @@ mod tests {
             })
             .unwrap();
 
-        for (index, expected) in TAB_HINTS.iter().take(2).enumerate() {
+        for index in 0..2 {
+            let expected = tab_hint(index).expect("a tab hint").to_string();
             let area = targets
                 .iter()
                 .find_map(|target| match target {
@@ -1034,12 +1510,12 @@ mod tests {
                 })
                 .expect("hinted tab target");
             let hint = &rendered.buffer[(area.x + 1, area.y)];
-            assert_eq!(hint.symbol(), *expected);
+            assert_eq!(hint.symbol(), expected);
             assert_eq!(hint.fg, Theme::default().drag);
         }
 
         for index in 0..2 {
-            let expected = app.rail_letter(index).expect("a rail letter").to_string();
+            let expected = rail_hint(index).expect("a rail hint").to_string();
             let area = targets
                 .iter()
                 .find_map(|target| match target {
@@ -1059,17 +1535,6 @@ mod tests {
             assert_eq!(icon.symbol(), app.active_tab().sessions[index].icon().glyph);
             assert_ne!(icon.symbol(), expected);
         }
-
-        for reserved in ['b', 'f', 'h', 'j', 'k', 'l', 'n', 't'] {
-            assert_eq!(app.rail_letter(usize::MAX), None, "the alphabet is finite");
-            assert!(
-                (0..26).all(|index| app.rail_letter(index) != Some(reserved)),
-                "{reserved} is bound and must not be a rail letter"
-            );
-        }
-        assert_eq!(app.rail_letter(6), Some('m'));
-        assert_eq!(app.rail_letter(7), Some('o'));
-        assert_eq!(app.rail_letter(12), Some('u'));
 
         let new_tab = targets
             .iter()
@@ -1300,6 +1765,396 @@ mod tests {
                 assert_ne!(rendered.buffer[(x, y)].symbol(), "×");
             }
         }
+    }
+
+    fn open_pane_picker(app: &mut App) {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+        let action = app.handle_shortcut_key(
+            KeyEvent::new_with_kind(KeyCode::Char('p'), KeyModifiers::ALT, KeyEventKind::Press),
+            Instant::now(),
+        );
+        assert_eq!(action, crate::app::ShortcutAction::Redraw);
+        assert!(app.pane_picker().is_some());
+    }
+
+    fn type_into_picker(app: &mut App, text: &str) {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+        for character in text.chars() {
+            app.handle_shortcut_key(
+                KeyEvent::new_with_kind(
+                    KeyCode::Char(character),
+                    KeyModifiers::NONE,
+                    KeyEventKind::Press,
+                ),
+                Instant::now(),
+            );
+        }
+    }
+
+    fn row_text(buffer: &ratatui::buffer::Buffer, area: Rect) -> String {
+        (area.x..area.right())
+            .map(|x| buffer[(x, area.y)].symbol())
+            .collect()
+    }
+
+    #[test]
+    fn the_pane_picker_floats_over_the_panes_and_lists_every_tab() {
+        let mut app = App::new(ViewportSize::new(29, 95), EventSender::disconnected())
+            .expect("spawn first tab");
+        app.add_tab(ViewportSize::new(29, 95))
+            .expect("spawn second tab");
+        app.tabs[0].title = "editor".to_owned();
+        app.tabs[1].title = "server".to_owned();
+        open_pane_picker(&mut app);
+        let mut targets = Vec::new();
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+
+        let rendered = terminal
+            .draw(|frame| {
+                targets = render(frame, &app, &AgentIcons::disabled(), Instant::now()).hit_targets
+            })
+            .unwrap();
+
+        let frame_area = targets
+            .iter()
+            .find_map(|target| match target {
+                HitTarget::Picker { area } => Some(*area),
+                _ => None,
+            })
+            .expect("the picker draws a frame");
+        let screen: String = (frame_area.y..frame_area.bottom())
+            .map(|y| {
+                row_text(
+                    rendered.buffer,
+                    Rect::new(frame_area.x, y, frame_area.width, 1),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(screen.contains("editor"), "{screen}");
+        assert!(screen.contains("server"), "{screen}");
+        // Two tab headers and a pane under each, every one a place a click can land.
+        assert_eq!(
+            targets
+                .iter()
+                .filter(|target| matches!(target, HitTarget::PickerRow { .. }))
+                .count(),
+            4
+        );
+    }
+
+    // The query is typed into the picker, so the cursor belongs there rather than in a pane behind
+    // it.
+    #[test]
+    fn the_picker_shows_the_query_and_takes_the_cursor() {
+        let mut app = App::new(ViewportSize::new(29, 95), EventSender::disconnected())
+            .expect("spawn first tab");
+        open_pane_picker(&mut app);
+        type_into_picker(&mut app, "ed");
+        let mut frame = None;
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+
+        let rendered = terminal
+            .draw(|target| {
+                frame = Some(render(
+                    target,
+                    &app,
+                    &AgentIcons::disabled(),
+                    Instant::now(),
+                ))
+            })
+            .unwrap();
+        let frame = frame.expect("a frame was rendered");
+
+        let frame_area = frame
+            .hit_targets
+            .iter()
+            .find_map(|target| match target {
+                HitTarget::Picker { area } => Some(*area),
+                _ => None,
+            })
+            .expect("the picker draws a frame");
+        let query_row = Rect::new(frame_area.x + 1, frame_area.y + 1, frame_area.width - 2, 1);
+        assert!(row_text(rendered.buffer, query_row).contains("> ed"));
+        let cursor = frame.cursor_position.expect("the query owns the cursor");
+        assert_eq!(cursor.y, query_row.y);
+        // The prompt is three columns, then the two characters typed.
+        assert_eq!(cursor.x, query_row.x + 5);
+    }
+
+    // The tab the keyboard is on is set apart by colour, not by a glyph, so the headers keep the
+    // column that indents the panes under them.
+    #[test]
+    fn the_current_tabs_header_is_brighter_than_the_rest() {
+        let mut app = App::new(ViewportSize::new(29, 95), EventSender::disconnected())
+            .expect("spawn first tab");
+        app.add_tab(ViewportSize::new(29, 95))
+            .expect("spawn second tab");
+        open_pane_picker(&mut app);
+        let mut targets = Vec::new();
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+
+        let rendered = terminal
+            .draw(|frame| {
+                targets = render(frame, &app, &AgentIcons::disabled(), Instant::now()).hit_targets
+            })
+            .unwrap();
+
+        let row = |index: usize| {
+            targets
+                .iter()
+                .find_map(|target| match target {
+                    HitTarget::PickerRow {
+                        index: row, area, ..
+                    } if *row == index => Some(*area),
+                    _ => None,
+                })
+                .expect("a picker row")
+        };
+        // Rows run header, pane, header, pane; the second tab is the active one.
+        let first = row(0);
+        let second = row(2);
+        assert_eq!(
+            rendered.buffer[(first.x + 1, first.y)].fg,
+            Theme::default().muted
+        );
+        assert_eq!(
+            rendered.buffer[(second.x + 1, second.y)].fg,
+            Theme::default().text
+        );
+        // Both start their title in the same column, one in from the frame.
+        assert_eq!(rendered.buffer[(first.x, first.y)].symbol(), " ");
+        assert_eq!(rendered.buffer[(second.x, second.y)].symbol(), " ");
+    }
+
+    // A list longer than the frame scrolls only as far as it must, and brings the tab header the
+    // selection sits under along with it.
+    #[test]
+    fn the_picker_scrolls_to_keep_the_selection_in_view() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+        let mut app = App::new(ViewportSize::new(29, 95), EventSender::disconnected())
+            .expect("spawn first tab");
+        for _ in 0..5 {
+            app.add_session(ViewportSize::new(29, 95))
+                .expect("spawn shell");
+        }
+        app.add_tab(ViewportSize::new(29, 95))
+            .expect("spawn second tab");
+        app.tabs[1].title = "the last tab".to_owned();
+        open_pane_picker(&mut app);
+        // Past the bottom of a frame that can only hold the first tab.
+        for _ in 0..6 {
+            app.handle_shortcut_key(
+                KeyEvent::new_with_kind(KeyCode::Down, KeyModifiers::NONE, KeyEventKind::Press),
+                Instant::now(),
+            );
+        }
+        let mut targets = Vec::new();
+        let mut terminal = Terminal::new(TestBackend::new(100, 12)).unwrap();
+
+        let rendered = terminal
+            .draw(|frame| {
+                targets = render(frame, &app, &AgentIcons::disabled(), Instant::now()).hit_targets
+            })
+            .unwrap();
+
+        let frame_area = targets
+            .iter()
+            .find_map(|target| match target {
+                HitTarget::Picker { area } => Some(*area),
+                _ => None,
+            })
+            .expect("the picker draws a frame");
+        let screen: String = (frame_area.y..frame_area.bottom())
+            .map(|y| {
+                row_text(
+                    rendered.buffer,
+                    Rect::new(frame_area.x, y, frame_area.width, 1),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            screen.contains("the last tab"),
+            "the selection's tab must have scrolled into view, got:\n{screen}"
+        );
+        // The selected row is the one painted in the active colour, and it has to be on screen.
+        let selected = (frame_area.y..frame_area.bottom())
+            .find(|y| rendered.buffer[(frame_area.x + 2, *y)].bg == app.theme.active);
+        assert!(selected.is_some(), "the selection must be drawn:\n{screen}");
+    }
+
+    /// The cells a pane title would occupy: the start of the pane's top row.
+    fn pane_title(buffer: &ratatui::buffer::Buffer, pane: Rect, width: u16) -> (String, bool) {
+        let end = pane.x.saturating_add(width).min(pane.right());
+        let text = (pane.x..end)
+            .map(|x| buffer[(x, pane.y)].symbol())
+            .collect();
+        let labelled = (pane.x..end).all(|x| buffer[(x, pane.y)].bg == Theme::default().active);
+        (text, labelled)
+    }
+
+    fn pane_areas(targets: &[HitTarget]) -> (Rect, Option<Rect>) {
+        let find = |wanted: fn(&HitTarget) -> Option<Rect>| targets.iter().find_map(wanted);
+        (
+            find(|target| match target {
+                HitTarget::MainPane { area } => Some(*area),
+                _ => None,
+            })
+            .expect("a main pane"),
+            find(|target| match target {
+                HitTarget::DrawerPane { area } => Some(*area),
+                _ => None,
+            }),
+        )
+    }
+
+    // A name is worth showing on the pane it belongs to, but only while that pane has the keyboard,
+    // and only when there is one. Everything else keeps its whole first row for the shell.
+    #[test]
+    fn only_the_focused_pane_shows_the_name_it_was_given() {
+        let mut app = App::new(ViewportSize::new(29, 95), EventSender::disconnected())
+            .expect("spawn first tab");
+        open_drawer(&mut app);
+        let main = app.active_tab().main_session;
+        let drawer = app.active_tab().drawer_session.expect("a drawer shell");
+        app.tabs[0].sessions[main].set_name(Some("api server".to_owned()));
+        // The drawer's pane is deliberately left unnamed.
+        let mut targets = Vec::new();
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+
+        let draw =
+            |app: &App, terminal: &mut Terminal<TestBackend>, targets: &mut Vec<HitTarget>| {
+                terminal
+                    .draw(|frame| {
+                        *targets =
+                            render(frame, app, &AgentIcons::disabled(), Instant::now()).hit_targets
+                    })
+                    .unwrap()
+                    .buffer
+                    .clone()
+            };
+
+        // The drawer took the focus when it opened, so the named main pane shows nothing yet.
+        let buffer = draw(&app, &mut terminal, &mut targets);
+        let (main_area, drawer_area) = pane_areas(&targets);
+        let drawer_area = drawer_area.expect("the drawer is open");
+        assert_eq!(app.active_tab().focused_session_index(), drawer);
+        assert!(!pane_title(&buffer, main_area, 12).1);
+        // The focused pane has no name, so it shows nothing either.
+        assert!(!pane_title(&buffer, drawer_area, 12).1);
+
+        app.handle_shortcut_key(
+            ratatui::crossterm::event::KeyEvent::new_with_kind(
+                KeyCode::Char('h'),
+                KeyModifiers::ALT,
+                KeyEventKind::Press,
+            ),
+            Instant::now(),
+        );
+        let buffer = draw(&app, &mut terminal, &mut targets);
+
+        let (text, labelled) = pane_title(&buffer, main_area, 12);
+        assert_eq!(text, " api server ");
+        assert!(
+            labelled,
+            "the name is drawn as a label, not as shell output"
+        );
+        // It sits on the pane's own first row; the shell underneath was never resized to fit it.
+        assert_eq!(
+            pane_sizes(Rect::new(0, 0, 100, 30), &app).main.rows,
+            main_area.height
+        );
+    }
+
+    // The rail is five columns wide and an agent icon fills a whole item, so a pane name is edited
+    // in a frame floating over the screen rather than in place the way a tab's is.
+    #[test]
+    fn the_pane_rename_floats_and_shows_the_name_it_falls_back_to() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+        let mut app = App::new(ViewportSize::new(29, 95), EventSender::disconnected())
+            .expect("spawn first tab");
+        app.handle_shortcut_key(
+            KeyEvent::new_with_kind(KeyCode::Char('.'), KeyModifiers::ALT, KeyEventKind::Press),
+            Instant::now(),
+        );
+        let (_, fallback) = app.renaming_pane().expect("the editor is open");
+        let fallback = fallback.to_owned();
+        let mut frame = None;
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+
+        let rendered = terminal
+            .draw(|target| {
+                frame = Some(render(
+                    target,
+                    &app,
+                    &AgentIcons::disabled(),
+                    Instant::now(),
+                ));
+            })
+            .unwrap();
+        let frame = frame.expect("a frame was rendered");
+
+        let prompt = frame
+            .hit_targets
+            .iter()
+            .find_map(|target| match target {
+                HitTarget::Prompt { area } => Some(*area),
+                _ => None,
+            })
+            .expect("the rename draws a frame");
+        let line = Rect::new(prompt.x + 1, prompt.y + 1, prompt.width - 2, 1);
+        let text = row_text(rendered.buffer, line);
+        // An empty editor shows the name the pane already answers to, so leaving it empty reads as
+        // a choice rather than as a blank.
+        assert!(text.contains(&fallback), "{text:?}");
+        // The prompt is three columns, so the placeholder starts at the fourth, under the cursor.
+        assert_eq!(
+            rendered.buffer[(line.x + 3, line.y)].fg,
+            Theme::default().muted,
+            "the fallback is drawn as a placeholder, not as typed text"
+        );
+        assert_eq!(
+            frame.cursor_position,
+            Some(Position::new(line.x + 3, line.y)),
+            "typing starts where the placeholder does"
+        );
+    }
+
+    // A terminal too small for the frame keeps the picker open; there is simply nowhere to draw it,
+    // and the pane behind it must not be left holding a cursor the picker has taken.
+    #[test]
+    fn a_terminal_too_small_for_the_picker_draws_no_frame() {
+        let mut app = App::new(ViewportSize::new(5, 15), EventSender::disconnected())
+            .expect("spawn first tab");
+        open_pane_picker(&mut app);
+        let mut frame = None;
+        let mut terminal = Terminal::new(TestBackend::new(20, 6)).unwrap();
+
+        terminal
+            .draw(|target| {
+                frame = Some(render(
+                    target,
+                    &app,
+                    &AgentIcons::disabled(),
+                    Instant::now(),
+                ))
+            })
+            .unwrap();
+        let frame = frame.expect("a frame was rendered");
+
+        assert!(
+            !frame
+                .hit_targets
+                .iter()
+                .any(|target| matches!(target, HitTarget::Picker { .. }))
+        );
+        assert_eq!(frame.cursor_position, None);
+        assert!(app.pane_picker().is_some());
     }
 
     fn show_shortcut_hints(app: &mut App) {

@@ -27,6 +27,7 @@ shunt server -t work       # run a session server in the foreground
 | --- | --- |
 | `Ctrl-G` `d` | Detach, leaving the shells running |
 | `Ctrl-G` `,` | Rename the current tab, same as `Option-,` |
+| `Ctrl-G` `.` | Name the focused pane, same as `Option-.` |
 | `Ctrl-G` `Ctrl-G` | Send a literal `Ctrl-G` to the focused shell |
 
 An unrecognised prefix command is dropped rather than passed through. After detaching, the server keeps running and `shunt attach` puts you back. One client is attached at a time: a new attach displaces the previous one.
@@ -44,12 +45,47 @@ An unrecognised prefix command is dropped rather than passed through. After deta
 
 While the editor is open every key belongs to it, so nothing reaches the focused shell and no other shortcut fires. Committing an empty name keeps the previous one.
 
+## Going to a pane
+
+`Option-P` opens a fuzzy picker over every pane in the session, in every tab, floating above whatever is on screen. It searches the path `tab title/pane label`, so one query can name the tab, the pane, or both at once: `serv/cl` finds the Claude pane in the tab called server. Matching is skim's, so the query is a subsequence and a capital letter is taken as meaning it. Results stay grouped under their tabs, and the tab whose best match is closest leads the list.
+
+| Key | Action |
+| --- | --- |
+| `Enter` | Go to the selected pane, or to the selected tab |
+| `Esc` | Close the picker |
+| `Up` / `Down`, `Ctrl-P` / `Ctrl-N`, `Tab` / `Shift-Tab` | Move the selection through headers and panes alike, with wrapping |
+| `Backspace` | Delete the last character |
+| `Ctrl-U` | Clear the query |
+| `Option-P` | Close the picker |
+
+The tab headers are choosable too, so a query that names a tab can take you to the tab itself without naming a pane in it; going to a tab leaves whatever it is showing exactly where it is. The selection starts on the first pane rather than the header above it, so a query that finds one pane still needs only `Enter`. Clicking a row goes there; clicking outside the frame closes the picker. While it is open every key belongs to it, so nothing reaches the focused shell, and a prefix command it does not answer is dropped rather than typed into the query.
+
+Each pane says where it is showing. A pane already in the main pane is simply focused, and one already in the open drawer is focused there. **A pane that is hidden opens in the drawer rather than displacing the main pane**, so going to look at a background shell never costs you the one you were working in. The tab always changes to the one that owns the pane.
+
+Panes are named by what is running in them rather than by the shell they started as, which is what the rail icons already track, or by a name you gave them. A dot marks the pane the keyboard is on now, and the header of the tab it is in is drawn brighter than the rest.
+
+## Naming a pane
+
+`Option-.` or `Ctrl-G` `.` names the pane the keyboard is on. A rail item is five columns by three rows and an agent icon fills one completely, so unlike a tab, a pane cannot be edited in place; the editor floats in the same frame the picker uses. The name is what the picker searches and shows.
+
+| Key | Action |
+| --- | --- |
+| `Enter` | Keep the name |
+| `Esc` | Abandon the edit |
+| `Backspace` | Delete the last character |
+| `Ctrl-U` | Clear the name |
+
+A named pane shows its name at the top left of the pane, but only while that pane holds the keyboard; an unnamed one shows nothing there, and neither does a named pane you are not in. The label sits on the pane's first row rather than reserving one, so moving the focus never resizes a shell or reflows what it is drawing.
+
+A pane you have not named is called after whatever is running in it, and follows that as it changes. Give it a name and the name sticks, however the program changes underneath; the rail icon still tracks the program either way. An empty editor shows the name the pane would fall back to, so committing nothing puts a named pane back to following its program again.
+
 ## Configuration
 
 Shunt reads `$XDG_CONFIG_HOME/shunt/config.toml`, falling back to `~/.config/shunt/config.toml`. On first run it writes that file out with the defaults below, commented, so the format is discoverable without reading this. Afterwards it is yours: Shunt never rewrites it. `--config PATH` points somewhere else, and a path named that way is never created, since a missing one is more likely a typo.
 
 ```toml
-# The modifier held with 1-9 to pick a tab, or with a rail letter to pick a shell.
+# The modifier held with 1-9 to pick a shell from the rail, or with shift and 1-9 to pick
+# a tab. A binding below on one of those keys takes that number away from the rail.
 select-modifier = "opt"
 
 [prefix]
@@ -68,6 +104,8 @@ focus-drawer   = ["opt-l", "opt-f", "opt-right"]
 focus-main     = ["opt-h", "opt-b", "opt-left"]
 toggle-drawer  = "opt-t"
 rename-tab     = ["opt-,", "prefix-,"]
+rename-pane    = ["opt-.", "prefix-."]
+pane-picker    = "opt-p"
 detach         = "prefix-d"
 
 [colors]
@@ -95,7 +133,9 @@ toggle-drawer = []
 
 Two commands on one key is an error rather than a race between them, and a misspelled command name or colour is reported rather than ignored.
 
-**The rail letters are whatever the bindings leave over.** Rebinding `new-shell` from `opt-n` to `opt-c` hands `n` back to the rail and takes `c` away from it, so a binding can never quietly shadow a shell selector. A binding that asks for shift claims nothing, which is why `opt-shift-n` opens a tab while `opt-n` still reaches the rail.
+**A binding you write beats a default that lands on it.** The written file pins every binding, so when a later Shunt release puts a new command on a key your file already spent, your file wins and the new default is simply left unbound. Two commands *you* wrote on one key is still an error rather than a race between them.
+
+**The rail and the tabs own the digits.** `select-modifier` with `1` through `9` picks a shell from the rail, and with shift picks a tab. Bindings are resolved first, so binding a command to `opt-3` takes that number away from the rail; no default does.
 
 Because the written file pins every default, a later Shunt release that changes one will not change it for you. Delete a line to follow the default again, or delete the file to start over.
 
@@ -114,7 +154,9 @@ Shunt intercepts the shortcuts below. Other keyboard input goes to the focused s
 | `Option-N` | Create a shell in the current tab |
 | `Option-Shift-N` | Create a tab |
 | `Option-,` | Rename the current tab |
-| `Option-1` through `Option-9` | Select a tab by its bottom-bar position |
+| `Option-.` | Name the focused pane |
+| `Option-1` through `Option-9` | Select a shell by its rail position |
+| `Option-Shift-1` through `Option-Shift-9` | Select a tab by its bottom-bar position |
 | `Option-[` / `Option-]` | Select the previous or next tab, with wrapping |
 | `Option-{` / `Option-}` | Move the current tab left or right, with wrapping |
 | `Option-J` / `Option-Down` | Select the next shell in the rail, with wrapping |
@@ -122,9 +164,9 @@ Shunt intercepts the shortcuts below. Other keyboard input goes to the focused s
 | `Option-L` / `Option-Right` | Open and focus the drawer |
 | `Option-H` / `Option-Left` | Focus the main pane |
 | `Option-T` | Toggle the drawer |
-| `Option` plus the letter shown beside a rail icon | Select that shell |
+| `Option-P` | Open the pane picker |
 
-Hold `Option` to show tab numbers and rail letters. When the drawer is open, shell cycling skips the main pane.
+Hold `Option` to show the rail numbers and the key each tab answers to. When the drawer is open, shell cycling skips the main pane.
 
 ## Mouse controls
 

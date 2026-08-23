@@ -12,6 +12,7 @@ mod ipc;
 mod keys;
 mod nerd_font;
 mod notifications;
+mod picker;
 mod process;
 mod protocol;
 mod runtime;

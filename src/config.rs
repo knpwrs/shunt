@@ -25,6 +25,8 @@ const DEFAULT_BINDINGS: &[(&str, &[&str])] = &[
     ("focus-main", &["opt-h", "opt-b", "opt-left"]),
     ("toggle-drawer", &["opt-t"]),
     ("rename-tab", &["opt-,", "prefix-,"]),
+    ("rename-pane", &["opt-.", "prefix-."]),
+    ("pane-picker", &["opt-p"]),
     ("detach", &["prefix-d"]),
 ];
 
@@ -121,8 +123,8 @@ fn default_document() -> String {
          \n",
     );
     text.push_str(&format!(
-        "# The modifier held with 1-9 to pick a tab, or with a rail letter to pick a shell.\n\
-         # The rail letters are whatever the bindings below leave over.\n\
+        "# The modifier held with 1-9 to pick a shell from the rail, or with shift and 1-9 to pick\n\
+         # a tab. A binding below on one of those keys takes that number away from the rail.\n\
          select-modifier = \"{DEFAULT_SELECT_MODIFIER}\"\n\n"
     ));
     text.push_str(&format!("[prefix]\nkey = \"{DEFAULT_PREFIX}\"\n\n"));
@@ -206,11 +208,13 @@ struct KeysFile {
     focus_main: Option<KeyList>,
     toggle_drawer: Option<KeyList>,
     rename_tab: Option<KeyList>,
+    rename_pane: Option<KeyList>,
+    pane_picker: Option<KeyList>,
     detach: Option<KeyList>,
 }
 
 impl KeysFile {
-    fn entries(&self) -> [(&'static str, &Option<KeyList>); 13] {
+    fn entries(&self) -> [(&'static str, &Option<KeyList>); 15] {
         [
             ("new-shell", &self.new_shell),
             ("new-tab", &self.new_tab),
@@ -224,6 +228,8 @@ impl KeysFile {
             ("focus-main", &self.focus_main),
             ("toggle-drawer", &self.toggle_drawer),
             ("rename-tab", &self.rename_tab),
+            ("rename-pane", &self.rename_pane),
+            ("pane-picker", &self.pane_picker),
             ("detach", &self.detach),
         ]
     }
@@ -275,6 +281,8 @@ fn command_for_name(name: &str) -> Option<Command> {
         "focus-main" => Command::Server(Action::FocusMain),
         "toggle-drawer" => Command::Server(Action::ToggleDrawer),
         "rename-tab" => Command::Server(Action::RenameTab),
+        "rename-pane" => Command::Server(Action::RenamePane),
+        "pane-picker" => Command::Server(Action::PanePicker),
         "detach" => Command::Detach,
         _ => return None,
     })
@@ -455,22 +463,46 @@ impl Config {
                     .collect(),
             };
             for text in texts {
-                entries.push((spec(&text)?, command));
+                entries.push((spec(&text)?, command, configured.is_some()));
             }
         }
 
-        // Two commands on one key would resolve by declaration order, which is not something a
-        // reader of the file could predict.
+        // Two commands the user wrote on one key would resolve by declaration order, which is not
+        // something a reader of the file could predict, so that is an error. A default landing on a
+        // key the file already spent is a different matter: the file wins and the default is simply
+        // not bound. The written file pins every binding, so without that rule adding a command to
+        // Shunt would stop every configuration written before it from loading at all.
+        let mut shadowed = Vec::new();
         for index in 1..entries.len() {
-            let (current, command) = entries[index];
-            if let Some((_, other)) = entries[..index].iter().find(|(earlier, earlier_command)| {
-                *earlier == current && *earlier_command != command
-            }) {
-                return Err(fail(format!(
-                    "two different commands are bound to the same key: {command:?} and {other:?}"
-                )));
+            let (current, command, current_configured) = &entries[index];
+            for (earlier, (spec, other, earlier_configured)) in entries[..index].iter().enumerate()
+            {
+                if spec != current || other == command {
+                    continue;
+                }
+                match (earlier_configured, current_configured) {
+                    (true, false) => shadowed.push(index),
+                    (false, true) => shadowed.push(earlier),
+                    // Two defaults colliding is a mistake in Shunt, and two configured keys
+                    // colliding is one the reader of the file has to settle.
+                    _ => {
+                        return Err(fail(format!(
+                            "two different commands are bound to the same key: {command:?} and {other:?}"
+                        )));
+                    }
+                }
             }
         }
+        let mut index = 0;
+        entries.retain(|_| {
+            let keep = !shadowed.contains(&index);
+            index += 1;
+            keep
+        });
+        let entries: Vec<(KeySpec, Command)> = entries
+            .into_iter()
+            .map(|(spec, command, _)| (spec, command))
+            .collect();
 
         let mut theme = Theme::default();
         if let Some(colors) = file.colors.as_ref() {
@@ -553,18 +585,41 @@ mod tests {
         assert_eq!(config.theme, Theme::default());
     }
 
-    // The rail alphabet the hand-maintained array used to hold, now derived from the bindings.
     #[test]
-    fn the_default_rail_alphabet_matches_the_letters_no_binding_claims() {
-        let alphabet = Config::defaults().bindings.rail_alphabet();
+    fn the_pane_picker_is_bound_to_option_p_by_default() {
+        let config = Config::defaults();
 
         assert_eq!(
-            alphabet,
-            vec![
-                'a', 'c', 'd', 'e', 'g', 'i', 'm', 'o', 'p', 'q', 'r', 's', 'u', 'v', 'w', 'x',
-                'y', 'z'
-            ]
+            config
+                .bindings
+                .resolve(&press(KeyCode::Char('p'), KeyModifiers::ALT), false),
+            Some(Command::Server(Action::PanePicker))
         );
+        // Space is ordinary typing, behind the prefix as well as without it.
+        for prefixed in [false, true] {
+            assert_eq!(
+                config
+                    .bindings
+                    .resolve(&press(KeyCode::Char(' '), KeyModifiers::NONE), prefixed),
+                None
+            );
+        }
+    }
+
+    // Digits are the rail and the tabs, so no default may take one away from them.
+    #[test]
+    fn no_default_binding_claims_a_digit() {
+        let config = Config::defaults();
+
+        for digit in '1'..='9' {
+            assert_eq!(
+                config
+                    .bindings
+                    .resolve(&press(KeyCode::Char(digit), KeyModifiers::ALT), false),
+                None,
+                "opt-{digit} belongs to the rail"
+            );
+        }
     }
 
     #[test]
@@ -584,11 +639,38 @@ mod tests {
             None,
             "the default must not linger alongside the replacement"
         );
-        // Rebinding moves which letter the rail loses. `new-tab` still holds Option-Shift-N, which
-        // claims nothing, so plain `n` comes back.
-        let alphabet = config.bindings.rail_alphabet();
-        assert!(alphabet.contains(&'n'));
-        assert!(!alphabet.contains(&'c'));
+    }
+
+    // The written file pins every binding, so a later Shunt release that puts a new command on a
+    // key an older file already spent must not stop that file from loading. The file wins.
+    #[test]
+    fn a_configured_binding_beats_a_default_that_lands_on_it() {
+        // A file written before the picker existed, which spent Option-P on something else.
+        let config = load("[keys]\ntoggle-drawer = [\"opt-p\", \"opt-t\"]\n").expect("load");
+
+        assert_eq!(
+            config
+                .bindings
+                .resolve(&press(KeyCode::Char('p'), KeyModifiers::ALT), false),
+            Some(Command::Server(Action::ToggleDrawer)),
+            "the key the file spent keeps doing what the file says"
+        );
+        // The command that lost the key keeps the rest of its bindings, and gains no others.
+        assert_eq!(
+            config
+                .bindings
+                .resolve(&press(KeyCode::Char('t'), KeyModifiers::ALT), false),
+            Some(Command::Server(Action::ToggleDrawer))
+        );
+    }
+
+    // Two keys the reader wrote are theirs to settle; Shunt must not pick one silently.
+    #[test]
+    fn two_configured_commands_on_one_key_are_still_an_error() {
+        let error = load("[keys]\nnew-shell = \"opt-z\"\ntoggle-drawer = \"opt-z\"\n")
+            .expect_err("a collision the file wrote must be reported");
+
+        assert!(error.to_string().contains("same key"), "{error}");
     }
 
     #[test]
@@ -616,7 +698,6 @@ mod tests {
                 .resolve(&press(KeyCode::Char('t'), KeyModifiers::ALT), false),
             None
         );
-        assert!(config.bindings.rail_alphabet().contains(&'t'));
     }
 
     #[test]
@@ -639,9 +720,12 @@ mod tests {
             load("select-modifier = \"ctrl\"\n[keys]\nnew-shell = \"ctrl-n\"\n").expect("load");
 
         assert_eq!(config.bindings.select_modifier(), KeyModifiers::CONTROL);
-        // With the select modifier moved, the Option bindings no longer take letters from the rail.
-        assert!(config.bindings.rail_alphabet().contains(&'t'));
-        assert!(!config.bindings.rail_alphabet().contains(&'n'));
+        assert_eq!(
+            config
+                .bindings
+                .resolve(&press(KeyCode::Char('n'), KeyModifiers::CONTROL), false),
+            Some(Command::Server(Action::NewShell))
+        );
     }
 
     #[test]
@@ -724,10 +808,6 @@ mod tests {
 
         let defaults = Config::defaults();
         assert_eq!(parsed.theme, defaults.theme);
-        assert_eq!(
-            parsed.bindings.rail_alphabet(),
-            defaults.bindings.rail_alphabet()
-        );
         assert_eq!(parsed.bindings.prefix(), defaults.bindings.prefix());
         assert_eq!(
             parsed.bindings.select_modifier(),

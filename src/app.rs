@@ -12,6 +12,7 @@ use crate::{
     config::{Config, Theme},
     keys::{Action, Bindings, Command},
     notifications::Occasion,
+    picker::{PaneCandidate, PanePicker, PanePlacement, Selection},
     process::ProcessTracker,
     runtime::EventSender,
     session::{Session, SessionId, ViewportSize},
@@ -45,6 +46,62 @@ enum PaneFocus {
 struct TabRename {
     tab: usize,
     buffer: String,
+}
+
+/// A pane rename in progress. The pane is held by id rather than by position, because a shell
+/// exiting elsewhere renumbers the rail under an open editor.
+#[derive(Clone, Debug)]
+struct PaneRename {
+    session: SessionId,
+    buffer: String,
+}
+
+/// What a key means to a one-line editor. The two renames read their keys the same way, so they
+/// share this rather than each spelling out the same match.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LineEdit {
+    Insert(char),
+    Delete,
+    Clear,
+    Commit,
+    Cancel,
+    Ignore,
+}
+
+fn line_edit(key: KeyEvent) -> LineEdit {
+    if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+        return LineEdit::Ignore;
+    }
+    let control = key.modifiers.contains(KeyModifiers::CONTROL);
+    match key.code {
+        KeyCode::Esc => LineEdit::Cancel,
+        KeyCode::Enter => LineEdit::Commit,
+        KeyCode::Backspace => LineEdit::Delete,
+        // Ctrl-U clears the line, as it does at a shell prompt, which is the quickest way to
+        // replace what the editor was seeded with rather than back over it.
+        KeyCode::Char('u') if control => LineEdit::Clear,
+        KeyCode::Char(character) if !control && !key.modifiers.contains(KeyModifiers::ALT) => {
+            LineEdit::Insert(character)
+        }
+        _ => LineEdit::Ignore,
+    }
+}
+
+/// Applies an edit to a buffer, reporting whether anything changed on screen.
+fn apply_line_edit(buffer: &mut String, edit: LineEdit) -> bool {
+    match edit {
+        LineEdit::Insert(character) => {
+            buffer.push(character);
+            true
+        }
+        LineEdit::Delete => buffer.pop().is_some(),
+        LineEdit::Clear => {
+            let had_text = !buffer.is_empty();
+            buffer.clear();
+            had_text
+        }
+        LineEdit::Commit | LineEdit::Cancel | LineEdit::Ignore => false,
+    }
 }
 
 pub(crate) struct Tab {
@@ -92,6 +149,18 @@ impl Tab {
         match (self.focus, self.drawer_open, self.drawer_session) {
             (PaneFocus::Drawer, true, Some(index)) => index,
             _ => self.main_session,
+        }
+    }
+
+    /// Where a pane of this tab is showing. Every tab has a main pane; the drawer shows a second
+    /// one when it is open, and the rest are running with nothing on screen.
+    fn placement_of(&self, index: usize) -> PanePlacement {
+        if index == self.main_session {
+            PanePlacement::Main
+        } else if self.drawer_open && self.drawer_session == Some(index) {
+            PanePlacement::Drawer
+        } else {
+            PanePlacement::Hidden
         }
     }
 
@@ -305,9 +374,9 @@ pub(crate) struct App {
     shortcut_hints: ShortcutHints,
     terminal_focused: bool,
     rename: Option<TabRename>,
+    pane_rename: Option<PaneRename>,
+    picker: Option<PanePicker>,
     bindings: Bindings,
-    /// The rail letters, derived once from the bindings rather than recomputed per keypress.
-    rail_letters: Vec<char>,
     pub(crate) theme: Theme,
 }
 
@@ -323,7 +392,6 @@ impl App {
         events: EventSender,
         config: Config,
     ) -> io::Result<Self> {
-        let rail_letters = config.bindings.rail_alphabet();
         let mut app = Self {
             tabs: Vec::new(),
             active_tab: 0,
@@ -337,8 +405,9 @@ impl App {
             shortcut_hints: ShortcutHints::default(),
             terminal_focused: true,
             rename: None,
+            pane_rename: None,
+            picker: None,
             bindings: config.bindings,
-            rail_letters,
             theme: config.theme,
         };
         app.add_tab(size)?;
@@ -419,9 +488,15 @@ impl App {
 
     pub(crate) fn handle_shortcut_key(&mut self, key: KeyEvent, now: Instant) -> ShortcutAction {
         // A rename owns the keyboard outright, so it is resolved before the hint tracking and
-        // before anything can be forwarded to a shell.
+        // before anything can be forwarded to a shell. The picker owns it the same way.
         if self.rename.is_some() {
             return self.handle_rename_key(key);
+        }
+        if self.pane_rename.is_some() {
+            return self.handle_pane_rename_key(key);
+        }
+        if self.picker.is_some() {
+            return self.handle_picker_key(key, false);
         }
         if let Some(action) = self.shortcut_hints.handle_option_key(key, now) {
             return action;
@@ -434,21 +509,18 @@ impl App {
             return self.run_command(command, key.kind);
         }
 
-        // Whatever the bindings did not claim may still belong to one of the two families that are
-        // generated rather than bound: the select modifier with a digit picks a tab, and with a rail
-        // letter picks a shell.
+        // Whatever the bindings did not claim may still belong to the two families that are
+        // generated rather than bound: the select modifier with a digit picks a shell from the rail,
+        // and with a shifted digit picks a tab.
         if key.modifiers.difference(KeyModifiers::SHIFT) != self.bindings.select_modifier() {
             return ShortcutAction::Forward;
         }
         let KeyCode::Char(character) = key.code else {
             return ShortcutAction::Forward;
         };
-        let character = character.to_ascii_lowercase();
-        let target = match character {
-            tab @ '1'..='9' => Some((true, tab as usize - '1' as usize)),
-            session => self.rail_index(session).map(|index| (false, index)),
-        };
-        let Some((tab_shortcut, index)) = target else {
+        let Some((tab_shortcut, index)) =
+            select_target(character, key.modifiers.contains(KeyModifiers::SHIFT))
+        else {
             return ShortcutAction::Forward;
         };
         if key.kind != KeyEventKind::Press {
@@ -511,6 +583,8 @@ impl App {
                 self.drawer_is_visible() != was_visible
             }
             Action::RenameTab => self.begin_tab_rename(),
+            Action::RenamePane => self.begin_pane_rename(),
+            Action::PanePicker => self.toggle_pane_picker(),
         };
         if changed {
             ShortcutAction::Redraw
@@ -525,21 +599,16 @@ impl App {
         if self.rename.is_some() {
             return self.handle_rename_key(key);
         }
+        if self.pane_rename.is_some() {
+            return self.handle_pane_rename_key(key);
+        }
+        if self.picker.is_some() {
+            return self.handle_picker_key(key, true);
+        }
         match self.bindings.resolve(&key, true) {
             Some(command) => self.run_command(command, key.kind),
             None => ShortcutAction::Consumed,
         }
-    }
-
-    /// The letter shown beside the rail item at `index`, if the alphabet reaches that far.
-    pub(crate) fn rail_letter(&self, index: usize) -> Option<char> {
-        self.rail_letters.get(index).copied()
-    }
-
-    fn rail_index(&self, character: char) -> Option<usize> {
-        self.rail_letters
-            .iter()
-            .position(|letter| *letter == character)
     }
 
     /// Opens a rename on the active tab, seeded with its current title.
@@ -584,50 +653,275 @@ impl App {
 
     /// Every key is consumed while a rename is open; none may reach the focused shell.
     fn handle_rename_key(&mut self, key: KeyEvent) -> ShortcutAction {
-        if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
-            return ShortcutAction::Consumed;
-        }
-        let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        match key.code {
-            KeyCode::Esc => {
+        match line_edit(key) {
+            LineEdit::Cancel => {
                 self.cancel_tab_rename();
                 ShortcutAction::Redraw
             }
-            KeyCode::Enter => {
+            LineEdit::Commit => {
                 self.commit_tab_rename();
                 ShortcutAction::Redraw
             }
-            KeyCode::Backspace => {
+            edit => {
                 let Some(rename) = self.rename.as_mut() else {
                     return ShortcutAction::Consumed;
                 };
-                if rename.buffer.pop().is_some() {
+                if apply_line_edit(&mut rename.buffer, edit) {
                     ShortcutAction::Redraw
                 } else {
                     ShortcutAction::Consumed
                 }
             }
-            // Ctrl-U clears the line, as it does at a shell prompt, which is the quickest way to
-            // replace a seeded default rather than back over it.
-            KeyCode::Char('u') if control => {
-                let Some(rename) = self.rename.as_mut() else {
-                    return ShortcutAction::Consumed;
-                };
-                if rename.buffer.is_empty() {
-                    ShortcutAction::Consumed
-                } else {
-                    rename.buffer.clear();
-                    ShortcutAction::Redraw
+        }
+    }
+
+    /// Opens the pane picker over everything, or closes it when it is already open, so the binding
+    /// that summons it also dismisses it.
+    fn toggle_pane_picker(&mut self) -> bool {
+        if self.picker.take().is_some() {
+            return true;
+        }
+        // Holding Option and then opening the picker would leave the hints painted under it.
+        self.shortcut_hints.clear();
+        self.picker = Some(PanePicker::new(self.pane_candidates()));
+        true
+    }
+
+    pub(crate) fn pane_picker(&self) -> Option<&PanePicker> {
+        self.picker.as_ref()
+    }
+
+    /// Every pane in the session, described for the picker. Panes are named by what is running in
+    /// them rather than by the shell they started as, which is what the rail icons already show.
+    fn pane_candidates(&self) -> Vec<PaneCandidate> {
+        let focused = (self.active_tab, self.active_tab().focused_session_index());
+        self.tabs
+            .iter()
+            .enumerate()
+            .flat_map(|(tab_index, tab)| {
+                tab.sessions
+                    .iter()
+                    .enumerate()
+                    .map(move |(index, session)| PaneCandidate {
+                        tab: tab_index,
+                        session: index,
+                        tab_title: tab.title.clone(),
+                        label: session.display_name().to_owned(),
+                        glyph: session.icon().glyph,
+                        color: session.icon().color,
+                        placement: tab.placement_of(index),
+                        attention: session.attention_since().is_some(),
+                        current: (tab_index, index) == focused,
+                    })
+            })
+            .collect()
+    }
+
+    /// Closes the picker on whatever it had selected. A tab header goes to that tab and leaves what
+    /// it is showing alone; a pane goes to the pane. A query that matched nothing simply closes.
+    fn activate_selection(&mut self) -> bool {
+        let Some(picker) = self.picker.take() else {
+            return false;
+        };
+        let Some(selection) = picker.selection() else {
+            return true;
+        };
+        match selection {
+            Selection::Tab(tab) => {
+                self.select_tab(tab);
+            }
+            Selection::Pane { tab, session } => {
+                self.activate_pane(tab, session);
+            }
+        }
+        true
+    }
+
+    /// Goes to a pane, wherever it is. The tab always changes to the one that owns it. A pane that
+    /// is already on screen keeps the place it has, and a hidden one opens in the drawer rather
+    /// than displacing whatever the main pane is showing.
+    fn activate_pane(&mut self, tab_index: usize, session_index: usize) -> bool {
+        if tab_index >= self.tabs.len() {
+            return false;
+        }
+        self.active_tab = tab_index;
+        let tab = &mut self.tabs[tab_index];
+        if session_index >= tab.sessions.len() {
+            return false;
+        }
+        if session_index == tab.main_session {
+            tab.focus = PaneFocus::Main;
+        } else if tab.drawer_open && tab.drawer_session == Some(session_index) {
+            tab.focus = PaneFocus::Drawer;
+        } else {
+            tab.drawer_session = Some(session_index);
+            tab.drawer_open = true;
+            tab.focus = PaneFocus::Drawer;
+        }
+        tab.sessions[session_index].clear_attention();
+        self.drag = None;
+        self.last_rail_click = None;
+        true
+    }
+
+    /// Every key belongs to the picker while it is open, so nothing reaches the focused shell and
+    /// no other shortcut fires.
+    fn handle_picker_key(&mut self, key: KeyEvent, prefixed: bool) -> ShortcutAction {
+        if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+            return ShortcutAction::Consumed;
+        }
+        // The binding that opened the picker closes it, however it is spelled.
+        if self.bindings.resolve(&key, prefixed) == Some(Command::Server(Action::PanePicker)) {
+            self.picker = None;
+            return ShortcutAction::Redraw;
+        }
+        // A prefix command the picker does not answer is dropped, the way any unrecognised one is.
+        // Falling through would type the command letter into the query instead.
+        if prefixed {
+            return ShortcutAction::Consumed;
+        }
+        match key.code {
+            KeyCode::Esc => {
+                self.picker = None;
+                return ShortcutAction::Redraw;
+            }
+            KeyCode::Enter => {
+                self.activate_selection();
+                return ShortcutAction::Redraw;
+            }
+            _ => {}
+        }
+
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let Some(picker) = self.picker.as_mut() else {
+            return ShortcutAction::Consumed;
+        };
+        let changed = match key.code {
+            KeyCode::Up | KeyCode::BackTab => picker.move_selection(false),
+            KeyCode::Down | KeyCode::Tab => picker.move_selection(true),
+            KeyCode::Char('p') if control => picker.move_selection(false),
+            KeyCode::Char('n') if control => picker.move_selection(true),
+            // Ctrl-U clears the line, as it does at a shell prompt and in the tab rename.
+            KeyCode::Char('u') if control => picker.clear_query(),
+            KeyCode::Backspace => picker.backspace(),
+            KeyCode::Char(character) if !control && !alt => picker.push(character),
+            _ => false,
+        };
+        if changed {
+            ShortcutAction::Redraw
+        } else {
+            ShortcutAction::Consumed
+        }
+    }
+
+    /// The picker floats over everything, so the mouse belongs to it too: a click on a row goes
+    /// there, and a click outside dismisses it rather than reaching the pane underneath.
+    fn handle_picker_mouse(&mut self, mouse: MouseEvent, targets: &[HitTarget]) {
+        let over = targets
+            .iter()
+            .find(|target| {
+                matches!(
+                    target,
+                    HitTarget::PickerRow { .. } | HitTarget::Picker { .. }
+                ) && contains(target.area(), mouse.column, mouse.row)
+            })
+            .map(HitTarget::action);
+        match mouse.kind {
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                if let Some(picker) = self.picker.as_mut() {
+                    picker.move_selection(mouse.kind == MouseEventKind::ScrollDown);
                 }
             }
-            KeyCode::Char(character) if !control && !key.modifiers.contains(KeyModifiers::ALT) => {
-                let Some(rename) = self.rename.as_mut() else {
-                    return ShortcutAction::Consumed;
-                };
-                rename.buffer.push(character);
+            MouseEventKind::Down(MouseButton::Left) => match over {
+                Some(HitTarget::PickerRow { index, .. }) => {
+                    if let Some(picker) = self.picker.as_mut() {
+                        picker.select(index);
+                    }
+                    self.activate_selection();
+                }
+                Some(_) => {}
+                None => self.picker = None,
+            },
+            _ => {}
+        }
+    }
+
+    /// Opens a rename on the focused pane, seeded with the name it was given before, if any. An
+    /// empty editor means the pane is still called after whatever is running in it.
+    fn begin_pane_rename(&mut self) -> bool {
+        if self.rename.is_some() || self.pane_rename.is_some() || self.picker.is_some() {
+            return false;
+        }
+        // Holding Option and then renaming would leave the hints painted over the editor.
+        self.shortcut_hints.clear();
+        let session = self.focused_session();
+        self.pane_rename = Some(PaneRename {
+            session: session.id(),
+            buffer: session.name().unwrap_or_default().to_owned(),
+        });
+        true
+    }
+
+    /// The text typed so far and the name the pane goes back to when the editor is left empty, for
+    /// the prompt to draw.
+    pub(crate) fn renaming_pane(&self) -> Option<(&str, &str)> {
+        let rename = self.pane_rename.as_ref()?;
+        let session = self.session_by_id(rename.session)?;
+        Some((rename.buffer.as_str(), session.application()))
+    }
+
+    fn session_by_id(&self, id: SessionId) -> Option<&Session> {
+        self.tabs
+            .iter()
+            .flat_map(|tab| &tab.sessions)
+            .find(|session| session.id() == id)
+    }
+
+    pub(crate) fn cancel_pane_rename(&mut self) -> bool {
+        self.pane_rename.take().is_some()
+    }
+
+    fn commit_pane_rename(&mut self) -> bool {
+        let Some(rename) = self.pane_rename.take() else {
+            return false;
+        };
+        let name = rename.buffer.trim();
+        // An empty name is how a pane goes back to being called after what is running in it, which
+        // it can always be told apart from by the rail icon.
+        let name = (!name.is_empty()).then(|| name.to_owned());
+        if let Some(session) = self
+            .tabs
+            .iter_mut()
+            .flat_map(|tab| &mut tab.sessions)
+            .find(|session| session.id() == rename.session)
+        {
+            session.set_name(name);
+        }
+        true
+    }
+
+    /// Every key belongs to the pane rename while it is open, as it does to a tab rename.
+    fn handle_pane_rename_key(&mut self, key: KeyEvent) -> ShortcutAction {
+        match line_edit(key) {
+            LineEdit::Cancel => {
+                self.cancel_pane_rename();
                 ShortcutAction::Redraw
             }
-            _ => ShortcutAction::Consumed,
+            LineEdit::Commit => {
+                self.commit_pane_rename();
+                ShortcutAction::Redraw
+            }
+            edit => {
+                let Some(rename) = self.pane_rename.as_mut() else {
+                    return ShortcutAction::Consumed;
+                };
+                if apply_line_edit(&mut rename.buffer, edit) {
+                    ShortcutAction::Redraw
+                } else {
+                    ShortcutAction::Consumed
+                }
+            }
         }
     }
 
@@ -915,9 +1209,18 @@ impl App {
         if self.tabs.is_empty() {
             self.active_tab = 0;
             self.should_quit = true;
+            self.picker = None;
         } else {
             self.active_tab = retained_active_tab
                 .unwrap_or_else(|| retained_before_active.min(self.tabs.len() - 1));
+            // The picker holds pane indices, which a removal has just renumbered. Rebuilding keeps
+            // the query and the frame on screen rather than pointing Enter at the wrong shell.
+            if changed && self.picker.is_some() {
+                let candidates = self.pane_candidates();
+                if let Some(picker) = self.picker.as_mut() {
+                    picker.reload(candidates);
+                }
+            }
         }
         changed
     }
@@ -930,6 +1233,22 @@ impl App {
         drawer_size: ViewportSize,
         screen_width: u16,
     ) -> io::Result<()> {
+        if self.picker.is_some() {
+            self.handle_picker_mouse(mouse, targets);
+            return Ok(());
+        }
+        if self.pane_rename.is_some() {
+            // A click past the prompt abandons the edit rather than reaching the pane under it.
+            if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                && !targets.iter().any(|target| {
+                    matches!(target, HitTarget::Prompt { .. })
+                        && contains(target.area(), mouse.column, mouse.row)
+                })
+            {
+                self.cancel_pane_rename();
+            }
+            return Ok(());
+        }
         match mouse.kind {
             MouseEventKind::ScrollUp => {
                 self.last_rail_click = None;
@@ -1162,6 +1481,25 @@ impl App {
         self.should_quit
     }
 }
+/// What a US layout produces for shift and the digits `1` through `9`. Terminals disagree about how
+/// they spell a shifted digit: with the keyboard enhancement flags it arrives as the digit with the
+/// shift modifier, and without them only as the punctuation the shift produced. Both are answered,
+/// the same way `opt-shift-[` and `opt-{` are both bound to moving a tab.
+pub(crate) const SHIFTED_DIGITS: [char; 9] = ['!', '@', '#', '$', '%', '^', '&', '*', '('];
+
+/// Resolves a character pressed with the select modifier into one of the two generated families:
+/// `(true, index)` picks a tab, `(false, index)` picks a shell from the rail.
+fn select_target(character: char, shift: bool) -> Option<(bool, usize)> {
+    if let Some(index) = SHIFTED_DIGITS
+        .iter()
+        .position(|shifted| *shifted == character)
+    {
+        return Some((true, index));
+    }
+    let digit = character.to_digit(10).filter(|digit| *digit != 0)?;
+    Some((shift, digit as usize - 1))
+}
+
 const fn remap_moved_index(current: usize, source: usize, destination: usize) -> usize {
     if current == source {
         destination
@@ -1193,25 +1531,61 @@ mod tests {
     const MAIN_SIZE: ViewportSize = ViewportSize::new(24, 60);
     const DRAWER_SIZE: ViewportSize = ViewportSize::new(24, 35);
     #[test]
-    fn option_number_switches_tabs_by_visible_position() {
+    fn option_shift_number_switches_tabs_by_visible_position() {
         let mut app = app_with_three_tabs();
         let now = Instant::now();
 
         assert_eq!(
-            app.handle_shortcut_key(option_character('1'), now),
+            app.handle_shortcut_key(option_shift_digit('1'), now),
             ShortcutAction::Redraw
         );
         assert_eq!(app.active_tab, 0);
         assert_eq!(
-            app.handle_shortcut_key(option_character('3'), now),
+            app.handle_shortcut_key(option_shift_digit('3'), now),
             ShortcutAction::Redraw
         );
         assert_eq!(app.active_tab, 2);
         assert_eq!(
-            app.handle_shortcut_key(option_character('9'), now),
+            app.handle_shortcut_key(option_shift_digit('9'), now),
             ShortcutAction::Consumed
         );
         assert_eq!(app.active_tab, 2);
+    }
+
+    // Terminals disagree about how a shifted digit is spelled: with the enhancement flags it is the
+    // digit plus shift, without them only the punctuation. Both have to reach the same tab.
+    #[test]
+    fn both_spellings_of_a_shifted_digit_reach_the_tab() {
+        let mut app = app_with_three_tabs();
+        let now = Instant::now();
+
+        for (index, punctuation) in ['!', '@', '#'].into_iter().enumerate() {
+            app.select_tab(2);
+            assert_eq!(
+                app.handle_shortcut_key(option_character(punctuation), now),
+                if index == 2 {
+                    ShortcutAction::Consumed
+                } else {
+                    ShortcutAction::Redraw
+                },
+                "{punctuation}"
+            );
+            assert_eq!(app.active_tab, index, "{punctuation}");
+
+            app.select_tab(2);
+            assert_eq!(
+                app.handle_shortcut_key(
+                    option_shift_digit(char::from_digit(index as u32 + 1, 10).unwrap()),
+                    now
+                ),
+                if index == 2 {
+                    ShortcutAction::Consumed
+                } else {
+                    ShortcutAction::Redraw
+                },
+            );
+            assert_eq!(app.active_tab, index);
+        }
     }
 
     #[test]
@@ -1591,21 +1965,46 @@ mod tests {
         assert_eq!(app.tabs[1].title, "second");
     }
 
+    // A bare digit is the rail, and a letter is no longer a shell selector at all.
     #[test]
-    fn rail_shortcut_positions_skip_navigation_and_action_letters() {
-        let app = test_app();
+    fn option_digits_select_shells_by_rail_position() {
+        let mut app = app_with_three_shells();
+        let now = Instant::now();
 
-        assert_eq!(app.rail_index('a'), Some(0));
-        assert_eq!(app.rail_index('g'), Some(4));
-        assert_eq!(app.rail_index('i'), Some(5));
-        assert_eq!(app.rail_index('m'), Some(6));
-        for reserved in ['b', 'f', 'h', 'j', 'k', 'l', 'n', 't'] {
-            assert_eq!(app.rail_index(reserved), None, "{reserved}");
+        assert_eq!(
+            app.handle_shortcut_key(option_character('1'), now),
+            ShortcutAction::Redraw
+        );
+        assert_eq!(app.active_tab().main_session, 0);
+        assert_eq!(
+            app.handle_shortcut_key(option_character('3'), now),
+            ShortcutAction::Redraw
+        );
+        assert_eq!(app.active_tab().main_session, 2);
+        // Past the end of the rail, and past the end of the family.
+        assert_eq!(
+            app.handle_shortcut_key(option_character('9'), now),
+            ShortcutAction::Consumed
+        );
+        assert_eq!(app.active_tab().main_session, 2);
+        assert_eq!(
+            app.handle_shortcut_key(option_character('0'), now),
+            ShortcutAction::Forward
+        );
+    }
+
+    // Letters belong to the bindings now; an unbound one reaches the shell.
+    #[test]
+    fn an_unbound_option_letter_is_forwarded() {
+        let mut app = app_with_three_shells();
+
+        for letter in ['a', 'q', 'z'] {
+            assert_eq!(
+                app.handle_shortcut_key(option_character(letter), Instant::now()),
+                ShortcutAction::Forward,
+                "{letter}"
+            );
         }
-        assert_eq!(app.rail_index('o'), Some(7));
-        assert_eq!(app.rail_index('s'), Some(11));
-        assert_eq!(app.rail_index('u'), Some(12));
-        assert_eq!(app.rail_index('z'), Some(17));
     }
 
     #[test]
@@ -1796,19 +2195,19 @@ mod tests {
     }
 
     #[test]
-    fn option_letter_switches_the_active_tabs_rail_selection() {
+    fn option_digit_switches_the_active_tabs_rail_selection() {
         let mut app = app_with_three_shells();
         let now = Instant::now();
 
         assert_eq!(
-            app.handle_shortcut_key(option_character('a'), now),
+            app.handle_shortcut_key(option_character('1'), now),
             ShortcutAction::Redraw
         );
         assert_eq!(app.active_tab().main_session, 0);
 
         app.active_tab_mut().drawer_open = true;
         assert_eq!(
-            app.handle_shortcut_key(option_character('D'), now),
+            app.handle_shortcut_key(option_character('3'), now),
             ShortcutAction::Redraw
         );
         assert_eq!(app.active_tab().main_session, 2);
@@ -1817,7 +2216,7 @@ mod tests {
     }
 
     #[test]
-    fn option_letter_for_the_main_shell_swaps_the_open_panes() {
+    fn option_digit_for_the_main_shell_swaps_the_open_panes() {
         let mut app = app_with_three_shells();
         let now = Instant::now();
         app.active_tab_mut().drawer_open = true;
@@ -1826,7 +2225,7 @@ mod tests {
         let main = Arc::clone(&app.active_tab().sessions[previous_main].parser);
 
         assert_eq!(
-            app.handle_shortcut_key(option_character('d'), now),
+            app.handle_shortcut_key(option_character('3'), now),
             ShortcutAction::Redraw
         );
 
@@ -2151,6 +2550,434 @@ mod tests {
         assert!(Arc::ptr_eq(&app.active_tab().sessions[0].parser, &selected));
     }
 
+    fn open_pane_rename(app: &mut App) {
+        assert_eq!(
+            app.handle_shortcut_key(option_character('.'), Instant::now()),
+            ShortcutAction::Redraw
+        );
+        assert!(app.renaming_pane().is_some());
+    }
+
+    fn focused_pane_name(app: &App) -> String {
+        app.focused_session().display_name().to_owned()
+    }
+
+    #[test]
+    fn option_period_names_the_focused_pane() {
+        let mut app = test_app();
+        let automatic = focused_pane_name(&app);
+        open_pane_rename(&mut app);
+
+        // The editor starts empty, showing the name the pane already answers to.
+        assert_eq!(app.renaming_pane(), Some(("", automatic.as_str())));
+        typed(&mut app, "api server");
+        app.handle_shortcut_key(press(KeyCode::Enter), Instant::now());
+
+        assert!(app.renaming_pane().is_none());
+        assert_eq!(focused_pane_name(&app), "api server");
+    }
+
+    // The name pins what the pane is called; the icon still follows whatever is running in it.
+    #[test]
+    fn a_named_pane_keeps_its_name_when_the_program_changes() {
+        let mut app = test_app();
+        open_pane_rename(&mut app);
+        typed(&mut app, "api");
+        app.handle_shortcut_key(press(KeyCode::Enter), Instant::now());
+
+        app.focused_session_mut().update_application("nvim");
+
+        assert_eq!(focused_pane_name(&app), "api");
+        assert_eq!(app.focused_session().application(), "nvim");
+    }
+
+    // Clearing the editor is how a pane goes back to being called after what is running in it.
+    #[test]
+    fn committing_an_empty_name_returns_the_pane_to_the_application() {
+        let mut app = test_app();
+        let automatic = focused_pane_name(&app);
+        open_pane_rename(&mut app);
+        typed(&mut app, "api");
+        app.handle_shortcut_key(press(KeyCode::Enter), Instant::now());
+        assert_eq!(focused_pane_name(&app), "api");
+
+        open_pane_rename(&mut app);
+        // The editor is seeded with the name it holds now, so clearing it is a deliberate act.
+        assert_eq!(app.renaming_pane(), Some(("api", automatic.as_str())));
+        clear_buffer(&mut app);
+        app.handle_shortcut_key(press(KeyCode::Enter), Instant::now());
+
+        assert_eq!(focused_pane_name(&app), automatic);
+    }
+
+    #[test]
+    fn escape_abandons_a_pane_rename() {
+        let mut app = test_app();
+        let automatic = focused_pane_name(&app);
+        open_pane_rename(&mut app);
+        typed(&mut app, "api");
+
+        app.handle_shortcut_key(press(KeyCode::Esc), Instant::now());
+
+        assert!(app.renaming_pane().is_none());
+        assert_eq!(focused_pane_name(&app), automatic);
+    }
+
+    // While the editor is open every key belongs to it, as with a tab rename.
+    #[test]
+    fn a_pane_rename_owns_the_keyboard() {
+        let mut app = app_with_three_shells();
+        let main = app.active_tab().main_session;
+        open_pane_rename(&mut app);
+
+        for character in "njk".chars() {
+            assert_ne!(
+                app.handle_shortcut_key(press(KeyCode::Char(character)), Instant::now()),
+                ShortcutAction::Forward
+            );
+        }
+
+        assert_eq!(app.renaming_pane().map(|(buffer, _)| buffer), Some("njk"));
+        assert_eq!(app.active_tab().main_session, main);
+        assert!(app.pane_picker().is_none());
+    }
+
+    // The editor holds its pane by id, so a shell exiting elsewhere cannot redirect the rename onto
+    // whichever pane slid into that position.
+    #[test]
+    fn a_pane_rename_follows_its_own_pane_when_another_shell_exits() {
+        let mut app = app_with_three_shells();
+        let renamed = app.focused_session().id();
+        assert_eq!(app.active_tab().main_session, 2);
+        open_pane_rename(&mut app);
+        typed(&mut app, "kept");
+
+        app.active_tab_mut().sessions[0].mark_finished();
+        assert!(app.remove_exited_sessions());
+        app.handle_shortcut_key(press(KeyCode::Enter), Instant::now());
+
+        let session = app
+            .active_tab()
+            .sessions
+            .iter()
+            .find(|session| session.id() == renamed)
+            .expect("the renamed pane is still there");
+        assert_eq!(session.display_name(), "kept");
+    }
+
+    // The name is what the picker searches and shows, which is the point of setting one.
+    #[test]
+    fn a_named_pane_is_findable_by_that_name_in_the_picker() {
+        let mut app = app_with_three_shells();
+        let named = app.focused_session().id();
+        open_pane_rename(&mut app);
+        typed(&mut app, "gateway");
+        app.handle_shortcut_key(press(KeyCode::Enter), Instant::now());
+        app.handle_shortcut_key(option_character('1'), Instant::now());
+        assert_ne!(app.focused_session().id(), named);
+
+        open_picker(&mut app);
+        for character in "gate".chars() {
+            picker_key(&mut app, KeyCode::Char(character));
+        }
+        picker_key(&mut app, KeyCode::Enter);
+
+        assert_eq!(app.focused_session().id(), named);
+    }
+
+    fn open_picker(app: &mut App) {
+        assert_eq!(
+            app.handle_shortcut_key(option_character('p'), Instant::now()),
+            ShortcutAction::Redraw
+        );
+        assert!(app.pane_picker().is_some());
+    }
+
+    fn picker_key(app: &mut App, code: KeyCode) -> ShortcutAction {
+        app.handle_shortcut_key(key_code(code, KeyModifiers::NONE), Instant::now())
+    }
+
+    #[test]
+    fn option_p_opens_and_closes_the_pane_picker() {
+        let mut app = test_app();
+
+        open_picker(&mut app);
+        assert_eq!(
+            app.handle_shortcut_key(option_character('p'), Instant::now()),
+            ShortcutAction::Redraw
+        );
+
+        assert!(app.pane_picker().is_none());
+    }
+
+    // A bare `p` is a query character, not the binding; only the modifier tells them apart.
+    #[test]
+    fn an_unmodified_p_is_typed_into_the_query() {
+        let mut app = test_app();
+        open_picker(&mut app);
+
+        picker_key(&mut app, KeyCode::Char('p'));
+        picker_key(&mut app, KeyCode::Char(' '));
+
+        assert_eq!(app.pane_picker().expect("picker is open").query(), "p ");
+    }
+
+    // The prefix stays escapable while the picker is open: a command it does not answer is dropped
+    // rather than typing its letter into the query.
+    #[test]
+    fn an_unanswered_prefix_command_does_not_reach_the_query() {
+        let mut app = test_app();
+        open_picker(&mut app);
+
+        assert_eq!(
+            app.handle_prefix_key(press(KeyCode::Char('q'))),
+            ShortcutAction::Consumed
+        );
+
+        assert_eq!(app.pane_picker().expect("picker is open").query(), "");
+    }
+
+    // While the picker is open every key belongs to it, so nothing reaches the focused shell.
+    #[test]
+    fn the_picker_owns_the_keyboard_while_it_is_open() {
+        let mut app = test_app();
+        open_picker(&mut app);
+
+        for character in "zsh".chars() {
+            assert_ne!(
+                picker_key(&mut app, KeyCode::Char(character)),
+                ShortcutAction::Forward
+            );
+        }
+
+        assert_eq!(app.pane_picker().expect("picker is open").query(), "zsh");
+    }
+
+    #[test]
+    fn escape_closes_the_picker_without_going_anywhere() {
+        let mut app = app_with_three_shells();
+        let before = (
+            app.active_tab().main_session,
+            app.active_tab().drawer_session,
+            app.drawer_is_visible(),
+        );
+        open_picker(&mut app);
+
+        assert_eq!(picker_key(&mut app, KeyCode::Esc), ShortcutAction::Redraw);
+
+        assert!(app.pane_picker().is_none());
+        assert_eq!(
+            (
+                app.active_tab().main_session,
+                app.active_tab().drawer_session,
+                app.drawer_is_visible()
+            ),
+            before
+        );
+    }
+
+    // The point of the picker: a pane nobody can see opens in the drawer, and whatever the main
+    // pane was showing stays there.
+    #[test]
+    fn picking_a_hidden_pane_opens_the_drawer_rather_than_taking_the_main_pane() {
+        let mut app = app_with_three_shells();
+        assert_eq!(app.active_tab().main_session, 2);
+        assert!(!app.drawer_is_visible());
+        let hidden = Arc::clone(&app.active_tab().sessions[1].parser);
+        let main = Arc::clone(&app.active_tab().sessions[2].parser);
+        open_picker(&mut app);
+
+        // The list runs in pane order, so one step down from the top lands on the hidden shell.
+        picker_key(&mut app, KeyCode::Down);
+        assert_eq!(picker_key(&mut app, KeyCode::Enter), ShortcutAction::Redraw);
+
+        assert!(app.pane_picker().is_none());
+        assert_eq!(app.active_tab().main_session, 2);
+        assert!(Arc::ptr_eq(&app.active_tab().sessions[2].parser, &main));
+        assert_eq!(app.active_tab().drawer_session, Some(1));
+        assert!(app.drawer_is_visible());
+        assert_eq!(app.active_tab().focus, PaneFocus::Drawer);
+        assert!(Arc::ptr_eq(&app.active_tab().sessions[1].parser, &hidden));
+    }
+
+    #[test]
+    fn picking_the_main_pane_focuses_it_and_leaves_the_drawer_shut() {
+        let mut app = app_with_three_shells();
+        open_picker(&mut app);
+
+        for _ in 0..2 {
+            picker_key(&mut app, KeyCode::Down);
+        }
+        picker_key(&mut app, KeyCode::Enter);
+
+        assert_eq!(app.active_tab().main_session, 2);
+        assert!(!app.drawer_is_visible());
+        assert_eq!(app.active_tab().focus, PaneFocus::Main);
+    }
+
+    // A pane the drawer is already showing is reached by focusing the drawer, not by reopening it
+    // somewhere else.
+    #[test]
+    fn picking_the_open_drawer_pane_only_moves_the_focus() {
+        let mut app = app_with_three_shells();
+        app.handle_shortcut_key(option_character('t'), Instant::now());
+        assert!(app.drawer_is_visible());
+        let drawer = app.active_tab().drawer_session.expect("drawer shell");
+        app.handle_shortcut_key(option_character('h'), Instant::now());
+        assert_eq!(app.active_tab().focus, PaneFocus::Main);
+        open_picker(&mut app);
+
+        for _ in 0..drawer {
+            picker_key(&mut app, KeyCode::Down);
+        }
+        picker_key(&mut app, KeyCode::Enter);
+
+        assert_eq!(app.active_tab().drawer_session, Some(drawer));
+        assert_eq!(app.active_tab().main_session, 2);
+        assert_eq!(app.active_tab().focus, PaneFocus::Drawer);
+    }
+
+    #[test]
+    fn picking_a_pane_in_another_tab_switches_to_that_tab() {
+        let mut app = app_with_three_tabs();
+        assert_eq!(app.active_tab, 2);
+        let first = app.tabs[0].sessions[0].id();
+        open_picker(&mut app);
+
+        picker_key(&mut app, KeyCode::Enter);
+
+        assert_eq!(app.active_tab, 0);
+        assert_eq!(app.focused_session().id(), first);
+    }
+
+    // Typing narrows the list, and the tab titles carry the numbers that tell them apart.
+    #[test]
+    fn a_query_reaches_a_pane_by_its_tab_name() {
+        let mut app = app_with_three_tabs();
+        app.tabs[0].title = "editor".to_owned();
+        app.tabs[1].title = "server".to_owned();
+        app.tabs[2].title = "notes".to_owned();
+        let server = app.tabs[1].sessions[0].id();
+        open_picker(&mut app);
+
+        for character in "serv".chars() {
+            picker_key(&mut app, KeyCode::Char(character));
+        }
+        picker_key(&mut app, KeyCode::Enter);
+
+        assert_eq!(app.active_tab, 1);
+        assert_eq!(app.focused_session().id(), server);
+    }
+
+    #[test]
+    fn a_query_that_matches_nothing_leaves_enter_with_nowhere_to_go() {
+        let mut app = app_with_three_tabs();
+        open_picker(&mut app);
+
+        for character in "qqqq".chars() {
+            picker_key(&mut app, KeyCode::Char(character));
+        }
+        picker_key(&mut app, KeyCode::Enter);
+
+        assert!(app.pane_picker().is_none());
+        assert_eq!(app.active_tab, 2);
+    }
+
+    // A shell can exit while the picker is open, which renumbers the panes it is holding.
+    #[test]
+    fn an_exiting_shell_rebuilds_the_open_picker_without_losing_the_query() {
+        let mut app = app_with_three_shells();
+        let survivor = app.active_tab().sessions[2].id();
+        open_picker(&mut app);
+        picker_key(&mut app, KeyCode::Char('s'));
+        let query = app
+            .pane_picker()
+            .expect("picker is open")
+            .query()
+            .to_owned();
+        app.active_tab_mut().sessions[0].mark_finished();
+
+        assert!(app.remove_exited_sessions());
+
+        let picker = app.pane_picker().expect("the picker stays open");
+        assert_eq!(picker.query(), query);
+        assert_eq!(picker.panes().len(), 2);
+        picker_key(&mut app, KeyCode::Down);
+        picker_key(&mut app, KeyCode::Enter);
+        assert_eq!(app.focused_session().id(), survivor);
+    }
+
+    #[test]
+    fn clicking_a_picker_row_goes_to_that_pane() {
+        let mut app = app_with_three_shells();
+        // Row 0 is the tab header, so row 2 is the second shell.
+        let targets = [
+            HitTarget::PickerRow {
+                index: 2,
+                area: Rect::new(20, 10, 40, 1),
+            },
+            HitTarget::Picker {
+                area: Rect::new(18, 8, 44, 8),
+            },
+        ];
+        open_picker(&mut app);
+
+        click(&mut app, &targets, 25, 10);
+
+        assert!(app.pane_picker().is_none());
+        assert_eq!(app.active_tab().drawer_session, Some(1));
+        assert!(app.drawer_is_visible());
+    }
+
+    // A header row is a destination too: it goes to the tab and leaves its panes where they are.
+    #[test]
+    fn choosing_a_tab_header_switches_tabs_without_moving_its_panes() {
+        let mut app = app_with_three_tabs();
+        app.select_tab(1);
+        app.add_session(MAIN_SIZE).expect("spawn a second shell");
+        let arrangement = (
+            app.tabs[1].main_session,
+            app.tabs[1].drawer_session,
+            app.tabs[1].drawer_open,
+        );
+        app.select_tab(0);
+        open_picker(&mut app);
+
+        // Rows run header, pane, header, pane, pane, header, pane; row 2 is the second tab.
+        assert_eq!(
+            app.pane_picker().expect("picker is open").rows()[2],
+            crate::picker::Row::Tab { tab: 1 }
+        );
+        picker_key(&mut app, KeyCode::Down);
+        picker_key(&mut app, KeyCode::Enter);
+
+        assert_eq!(app.active_tab, 1);
+        assert_eq!(
+            (
+                app.tabs[1].main_session,
+                app.tabs[1].drawer_session,
+                app.tabs[1].drawer_open
+            ),
+            arrangement,
+            "going to a tab must not rearrange what it is showing"
+        );
+    }
+
+    // Clicking past the frame dismisses the picker rather than reaching the pane underneath it.
+    #[test]
+    fn clicking_outside_the_picker_dismisses_it() {
+        let mut app = app_with_three_shells();
+        let targets = [HitTarget::Picker {
+            area: Rect::new(18, 8, 44, 8),
+        }];
+        open_picker(&mut app);
+
+        click(&mut app, &targets, 2, 2);
+
+        assert!(app.pane_picker().is_none());
+        assert!(!app.drawer_is_visible());
+    }
+
     fn app_with_three_tabs() -> App {
         let mut app =
             App::new(MAIN_SIZE, EventSender::disconnected()).expect("spawn initial shell");
@@ -2280,6 +3107,14 @@ mod tests {
     }
     fn option_character(character: char) -> KeyEvent {
         option_code(KeyCode::Char(character))
+    }
+
+    /// The spelling a terminal that honours the keyboard enhancement flags reports.
+    fn option_shift_digit(digit: char) -> KeyEvent {
+        key_code(
+            KeyCode::Char(digit),
+            KeyModifiers::ALT | KeyModifiers::SHIFT,
+        )
     }
 
     fn option_code(code: KeyCode) -> KeyEvent {

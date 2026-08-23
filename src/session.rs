@@ -199,6 +199,9 @@ pub(crate) struct Session {
     pub(crate) label: String,
     icon: ProcessIcon,
     application: String,
+    /// A name the user gave this pane. It pins what the pane is called however the program running
+    /// in it changes; cleared back to `None`, the pane follows the application again.
+    name: Option<String>,
     master: Box<dyn MasterPty + Send>,
     #[cfg(not(unix))]
     root_process_id: Option<u32>,
@@ -343,6 +346,7 @@ impl Session {
             label: label.clone(),
             icon,
             application: label,
+            name: None,
             master: pair.master,
             #[cfg(not(unix))]
             root_process_id,
@@ -451,6 +455,27 @@ impl Session {
 
     pub(crate) const fn icon(&self) -> ProcessIcon {
         self.icon
+    }
+
+    /// What is running in the pane now. `label` is the shell it started as and never moves.
+    pub(crate) fn application(&self) -> &str {
+        &self.application
+    }
+
+    /// What to call this pane: the name the user gave it, or else what is running in it.
+    pub(crate) fn display_name(&self) -> &str {
+        self.name.as_deref().unwrap_or(&self.application)
+    }
+
+    /// The name the user gave, if any, for an editor to start from.
+    pub(crate) fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    /// Sets or, with `None`, clears the name. A cleared pane goes back to being called after
+    /// whatever is running in it.
+    pub(crate) fn set_name(&mut self, name: Option<String>) {
+        self.name = name;
     }
 
     pub(crate) fn update_application(&mut self, application: &str) -> bool {

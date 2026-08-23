@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, fmt};
+use std::fmt;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use serde::{Deserialize, Serialize};
@@ -19,6 +19,8 @@ pub(crate) enum Action {
     FocusMain,
     ToggleDrawer,
     RenameTab,
+    RenamePane,
+    PanePicker,
 }
 
 /// A bound command. Detaching is resolved by the client so that it still works when the server has
@@ -164,18 +166,6 @@ impl KeySpec {
         }
     }
 
-    /// The letter this binding takes out of the rail alphabet, if any. A binding that asks for shift
-    /// takes nothing, because the unshifted press is still free to select a shell.
-    fn claimed_letter(&self, select_modifier: KeyModifiers) -> Option<char> {
-        if self.prefixed || self.shift || self.modifiers != select_modifier {
-            return None;
-        }
-        match self.code {
-            KeyCode::Char(character) if character.is_ascii_lowercase() => Some(character),
-            _ => None,
-        }
-    }
-
     fn code_matches(&self, key: &KeyEvent) -> bool {
         match (self.code, key.code) {
             (KeyCode::Char(wanted), KeyCode::Char(seen)) => seen.to_ascii_lowercase() == wanted,
@@ -306,19 +296,6 @@ impl Bindings {
                 .map(|(spec, _)| *spec)
                 .collect(),
         }
-    }
-
-    /// The rail letters, which are whatever the bindings did not take. Deriving this rather than
-    /// listing it keeps a new binding from silently shadowing a shell selector.
-    pub(crate) fn rail_alphabet(&self) -> Vec<char> {
-        let claimed: BTreeSet<char> = self
-            .entries
-            .iter()
-            .filter_map(|(spec, _)| spec.claimed_letter(self.select_modifier))
-            .collect();
-        ('a'..='z')
-            .filter(|letter| !claimed.contains(letter))
-            .collect()
     }
 }
 
@@ -548,34 +525,6 @@ mod tests {
 
         assert_eq!(bindings.resolve(&d, true), Some(Command::Detach));
         assert_eq!(bindings.resolve(&d, false), None);
-    }
-
-    #[test]
-    fn the_rail_alphabet_is_whatever_the_bindings_left() {
-        let bindings = test_bindings();
-
-        let alphabet = bindings.rail_alphabet();
-
-        // `n` and `t` are bound with the select modifier; `d` and `,` are prefixed, so they are not.
-        assert!(!alphabet.contains(&'n'));
-        assert!(!alphabet.contains(&'t'));
-        assert!(alphabet.contains(&'d'));
-        assert_eq!(alphabet.len(), 24);
-    }
-
-    // Option-Shift-N opens a tab, and Option-n is still free to select the rail's `n` shell.
-    #[test]
-    fn a_shift_binding_leaves_its_letter_in_the_rail_alphabet() {
-        let bindings = Bindings::new(
-            KeySpec::parse("ctrl-g").unwrap(),
-            vec![(
-                KeySpec::parse("opt-shift-x").unwrap(),
-                Command::Server(Action::NewTab),
-            )],
-            KeyModifiers::ALT,
-        );
-
-        assert!(bindings.rail_alphabet().contains(&'x'));
     }
 
     #[test]

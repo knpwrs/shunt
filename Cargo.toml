@@ -19,6 +19,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 bincode = { version = "2", features = ["serde"] }
 crossterm = { version = "0.29", features = ["serde"] }
 toml = "1.1.4"
+fuzzy-matcher = "0.3.7"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
