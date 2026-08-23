@@ -2888,8 +2888,10 @@ mod tests {
     fn an_exiting_shell_rebuilds_the_open_picker_without_losing_the_query() {
         let mut app = app_with_three_shells();
         let survivor = app.active_tab().sessions[2].id();
+        // A query the tab answers whatever the machine's shell is called.
+        app.tabs[0].title = "workspace".to_owned();
         open_picker(&mut app);
-        picker_key(&mut app, KeyCode::Char('s'));
+        picker_key(&mut app, KeyCode::Char('w'));
         let query = app
             .pane_picker()
             .expect("picker is open")
