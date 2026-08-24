@@ -6,6 +6,7 @@ mod app;
 mod cli;
 mod client;
 mod config;
+mod cwd;
 mod icons;
 mod input;
 mod ipc;

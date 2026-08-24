@@ -1,5 +1,6 @@
 use std::{
     io,
+    path::PathBuf,
     time::{Duration, Instant},
 };
 
@@ -120,8 +121,9 @@ impl Tab {
         id: SessionId,
         size: ViewportSize,
         events: EventSender,
+        directory: Option<PathBuf>,
     ) -> io::Result<Self> {
-        let session = Session::spawn(id, size, events)?;
+        let session = Session::spawn(id, size, events, directory)?;
         Ok(Self {
             title: format!("{number} {}", session.label),
             sessions: vec![session],
@@ -1105,8 +1107,15 @@ impl App {
     }
 
     pub(crate) fn add_tab(&mut self, size: ViewportSize) -> io::Result<()> {
+        let directory = self.focused_directory();
         let id = self.take_session_id();
-        let tab = Tab::new(self.next_tab_number, id, size, self.events.clone())?;
+        let tab = Tab::new(
+            self.next_tab_number,
+            id,
+            size,
+            self.events.clone(),
+            directory,
+        )?;
         self.next_tab_number += 1;
         self.tabs.push(tab);
         self.active_tab = self.tabs.len() - 1;
@@ -1114,11 +1123,13 @@ impl App {
     }
 
     pub(crate) fn add_session(&mut self, size: ViewportSize) -> io::Result<()> {
+        let directory = self.focused_directory();
         let id = self.take_session_id();
         let events = self.events.clone();
         let tab = &mut self.tabs[self.active_tab];
         let previous_main = tab.main_session;
-        tab.sessions.push(Session::spawn(id, size, events)?);
+        tab.sessions
+            .push(Session::spawn(id, size, events, directory)?);
         let index = tab.sessions.len() - 1;
         if tab.drawer_open {
             tab.select_drawer(index);
@@ -1129,6 +1140,15 @@ impl App {
             tab.select_main(index);
         }
         Ok(())
+    }
+
+    /// Where a new pane should start: wherever the focused one is. The very first pane of a
+    /// session has nothing to inherit from, and starts where the server is.
+    fn focused_directory(&self) -> Option<PathBuf> {
+        let tab = self.tabs.get(self.active_tab)?;
+        tab.sessions
+            .get(tab.focused_session_index())
+            .and_then(Session::working_directory)
     }
 
     fn take_session_id(&mut self) -> SessionId {
@@ -2278,6 +2298,49 @@ mod tests {
         assert_eq!(app.active_tab().main_session, 1);
         assert_eq!(app.active_tab().drawer_session, Some(0));
         assert!(Arc::ptr_eq(&app.active_tab().sessions[0].parser, &first));
+    }
+
+    /// Both a new pane and a new tab start from the focused pane, so this covers the pair of them.
+    #[test]
+    fn a_new_pane_and_a_new_tab_start_where_the_focused_pane_is() {
+        let expected = std::env::temp_dir()
+            .canonicalize()
+            .expect("resolve the temporary directory");
+        let report = format!(
+            "\x1b]7;file://{}\x1b\\",
+            expected.to_str().expect("a temporary directory to name")
+        );
+        let mut app = test_app();
+        app.focused_session()
+            .parser
+            .write()
+            .process(report.as_bytes());
+
+        app.add_session(MAIN_SIZE).expect("spawn second shell");
+        assert_eq!(
+            settled_directory(app.focused_session(), &expected),
+            Some(expected.clone()),
+            "a pane opened from that one should have been started there"
+        );
+
+        app.add_tab(MAIN_SIZE).expect("spawn second tab");
+        assert_eq!(
+            settled_directory(app.focused_session(), &expected),
+            Some(expected)
+        );
+    }
+
+    /// A shell sets its directory between the fork and the exec, so the answer can lag the call
+    /// that goes looking for it.
+    fn settled_directory(session: &Session, expected: &std::path::Path) -> Option<PathBuf> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let directory = session.working_directory();
+            if directory.as_deref() == Some(expected) || Instant::now() >= deadline {
+                return directory;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]

@@ -3,7 +3,7 @@ use std::{
     env,
     ffi::OsStr,
     io::{self, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU8, Ordering},
@@ -14,6 +14,7 @@ use std::{
 };
 
 use crate::{
+    cwd,
     icons::{self, ProcessIcon},
     notifications::{Decoder, NotificationEvent, Occasion, Occasions},
     runtime::EventSender,
@@ -124,6 +125,7 @@ pub(crate) struct TerminalCallbacks {
     sender: SyncSender<Vec<u8>>,
     unusable: Arc<AtomicBool>,
     cursor_style: Arc<AtomicU8>,
+    directory: Arc<RwLock<Option<PathBuf>>>,
 }
 
 impl vt100::Callbacks for TerminalCallbacks {
@@ -161,6 +163,15 @@ impl vt100::Callbacks for TerminalCallbacks {
                 self.reply(format!("\x1b[{};{}R", row + 1, column + 1).into_bytes());
             }
             _ => {}
+        }
+    }
+
+    /// A shell that sends OSC 7 says where it has moved to as it moves. Remembering the last
+    /// report is what lets a pane opened from this one start in the directory the user typed
+    /// rather than the one it resolves to.
+    fn unhandled_osc(&mut self, _screen: &mut vt100::Screen, params: &[&[u8]]) {
+        if let Some(directory) = cwd::reported(params) {
+            *self.directory.write() = Some(directory);
         }
     }
 }
@@ -214,21 +225,26 @@ pub(crate) struct Session {
     dirty: Arc<DirtySignal>,
     attention: Arc<AttentionSignal>,
     cursor_style: Arc<AtomicU8>,
+    /// The directory the shell last reported over OSC 7, if it reports at all.
+    directory: Arc<RwLock<Option<PathBuf>>>,
     attention_since: Cell<Option<Instant>>,
     size: Cell<ViewportSize>,
 }
 
 impl Session {
+    /// Starts a shell in `directory`, or where the server itself is sitting when there is none to
+    /// start from.
     pub(crate) fn spawn(
         id: SessionId,
         size: ViewportSize,
         events: EventSender,
+        directory: Option<PathBuf>,
     ) -> io::Result<Self> {
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(size.as_pty())
             .map_err(|error| io::Error::other(error.to_string()))?;
-        let command = shell_command();
+        let command = shell_command(directory);
 
         let mut reader = pair
             .master
@@ -252,6 +268,7 @@ impl Session {
         let dirty = Arc::new(DirtySignal::new(id, events.clone()));
         let attention = Arc::new(AttentionSignal::new(id, events.clone()));
         let cursor_style = Arc::new(AtomicU8::new(0));
+        let directory = Arc::new(RwLock::new(None));
         let (input_sender, input_receiver) = mpsc::sync_channel::<Vec<u8>>(WRITE_QUEUE_CAPACITY);
         let (reply_sender, reply_receiver) = mpsc::sync_channel::<Vec<u8>>(WRITE_QUEUE_CAPACITY);
         let parser = Arc::new(RwLock::new(vt100::Parser::new_with_callbacks(
@@ -262,6 +279,7 @@ impl Session {
                 sender: reply_sender.clone(),
                 unusable: Arc::clone(&unusable),
                 cursor_style: Arc::clone(&cursor_style),
+                directory: Arc::clone(&directory),
             },
         )));
 
@@ -359,6 +377,7 @@ impl Session {
             dirty,
             attention,
             cursor_style,
+            directory,
             attention_since: Cell::new(None),
             size: Cell::new(size),
         })
@@ -485,6 +504,34 @@ impl Session {
         self.icon = icons::for_process(application);
         application.clone_into(&mut self.application);
         true
+    }
+
+    /// Where a pane opened from this one should start: what the shell last reported over OSC 7,
+    /// or else where the operating system says the pane's process is sitting. A directory that has
+    /// since been removed is passed over rather than handed to a shell that would fail to start in
+    /// it.
+    pub(crate) fn working_directory(&self) -> Option<PathBuf> {
+        let reported = self.directory.read().clone();
+        reported
+            .into_iter()
+            .chain(self.directory_candidates().filter_map(cwd::of_process))
+            .find(|directory| directory.is_dir())
+    }
+
+    /// The processes worth asking, nearest first: whatever the pane is running now, and failing
+    /// that the shell it started as. A `sudo` shell answers for neither, and then the pane simply
+    /// has no directory to offer.
+    #[cfg(unix)]
+    fn directory_candidates(&self) -> impl Iterator<Item = u32> {
+        [self.master.process_group_leader(), self.session_leader]
+            .into_iter()
+            .flatten()
+            .filter_map(|process_id| u32::try_from(process_id).ok())
+    }
+
+    #[cfg(not(unix))]
+    fn directory_candidates(&self) -> impl Iterator<Item = u32> {
+        self.root_process_id.into_iter()
     }
 
     #[cfg(unix)]
@@ -654,14 +701,13 @@ fn silent_command() -> CommandBuilder {
     CommandBuilder::new("/bin/cat")
 }
 
-fn shell_command() -> CommandBuilder {
+fn shell_command(directory: Option<PathBuf>) -> CommandBuilder {
     #[cfg(all(test, unix))]
-    if silent_shell_requested() {
-        return silent_command();
-    }
-
-    #[cfg(all(test, unix))]
-    let command = CommandBuilder::new("/bin/sh");
+    let mut command = if silent_shell_requested() {
+        silent_command()
+    } else {
+        CommandBuilder::new("/bin/sh")
+    };
     #[cfg(all(test, windows))]
     let mut command = {
         let mut command = CommandBuilder::new("cmd.exe");
@@ -672,9 +718,10 @@ fn shell_command() -> CommandBuilder {
     #[cfg(not(test))]
     let mut command = CommandBuilder::new_default_prog();
 
-    #[cfg(not(test))]
-    if let Ok(cwd) = env::current_dir() {
-        command.cwd(cwd);
+    // Where the server was started is a poor answer, but it is the only one left for the first
+    // shell of a session, which has no pane to have come from.
+    if let Some(directory) = directory.or_else(|| env::current_dir().ok()) {
+        command.cwd(directory);
     }
     command
 }
@@ -706,6 +753,7 @@ mod tests {
                 sender,
                 unusable: Arc::clone(&unusable),
                 cursor_style: Arc::new(AtomicU8::new(0)),
+                directory: Arc::new(RwLock::new(None)),
             },
         );
 
@@ -729,6 +777,7 @@ mod tests {
                 sender,
                 unusable: Arc::clone(&unusable),
                 cursor_style: Arc::new(AtomicU8::new(0)),
+                directory: Arc::new(RwLock::new(None)),
             },
         );
 
@@ -749,6 +798,7 @@ mod tests {
                 sender,
                 unusable: Arc::new(AtomicBool::new(false)),
                 cursor_style: Arc::clone(&cursor_style),
+                directory: Arc::new(RwLock::new(None)),
             },
         );
 
@@ -825,12 +875,94 @@ mod tests {
 
         assert!(output.is_empty());
     }
+
+    /// The child sets its directory between the fork and the exec, and a report has to travel the
+    /// reader thread, so either answer can lag the call that goes looking for it.
+    fn directory_when_settled(session: &Session, expected: &Path) -> Option<PathBuf> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let directory = session.working_directory();
+            if directory.as_deref() == Some(expected) || Instant::now() >= deadline {
+                return directory;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_shell_starts_in_the_directory_it_was_given() {
+        let expected = env::temp_dir()
+            .canonicalize()
+            .expect("resolve the temporary directory");
+        let session = Session::spawn(
+            SessionId::new(92),
+            ViewportSize::new(10, 40),
+            EventSender::disconnected(),
+            Some(expected.clone()),
+        )
+        .expect("spawn test shell");
+
+        assert_eq!(
+            directory_when_settled(&session, &expected),
+            Some(expected),
+            "the operating system should place the shell where it was told to"
+        );
+    }
+
+    #[test]
+    fn real_pty_osc_7_overrides_where_the_process_is() {
+        let session = Session::spawn(
+            SessionId::new(93),
+            ViewportSize::new(10, 40),
+            EventSender::disconnected(),
+            None,
+        )
+        .expect("spawn test shell");
+        session
+            .write(b"printf '\\033]7;file:///tmp\\007'\r".to_vec())
+            .expect("write the directory report");
+
+        // Where the process is would resolve `/tmp` on macOS; the shell's own answer is kept as it
+        // was sent, which is the point of preferring it.
+        assert_eq!(
+            directory_when_settled(&session, Path::new("/tmp")),
+            Some(PathBuf::from("/tmp"))
+        );
+    }
+
+    #[test]
+    fn a_directory_report_from_another_machine_leaves_the_pane_where_it_is() {
+        let (sender, _receiver) = mpsc::sync_channel(1);
+        let directory = Arc::new(RwLock::new(None));
+        let mut parser = vt100::Parser::new_with_callbacks(
+            24,
+            80,
+            0,
+            TerminalCallbacks {
+                sender,
+                unusable: Arc::new(AtomicBool::new(false)),
+                cursor_style: Arc::new(AtomicU8::new(0)),
+                directory: Arc::clone(&directory),
+            },
+        );
+
+        parser.process(b"\x1b]7;file:///tmp\x1b\\");
+        assert_eq!(*directory.read(), Some(PathBuf::from("/tmp")));
+
+        parser.process(b"\x1b]7;file://elsewhere/srv\x1b\\");
+        assert_eq!(
+            *directory.read(),
+            Some(PathBuf::from("/tmp")),
+            "a report from the far side of an ssh session names nothing that is here"
+        );
+    }
+
     #[test]
     fn real_pty_osc_notification_requests_attention() {
         let (mut queue, events) = EventQueue::new();
         let id = SessionId::new(91);
         let session =
-            Session::spawn(id, ViewportSize::new(10, 40), events).expect("spawn test shell");
+            Session::spawn(id, ViewportSize::new(10, 40), events, None).expect("spawn test shell");
         session
             .write(b"printf '\\033]9;REAL_PTY\\007'\r".to_vec())
             .expect("write notification command");

@@ -145,6 +145,14 @@ Sockets live in a directory named for the wire contract, not for the crate versi
 
 Set your terminal font to a Nerd Font for general rail icons. Claude Code, Codex, OMP, Gemini CLI, OpenCode, Aider, Goose, Amp, Crush, Droid, Kiro, GitHub Copilot CLI, and Cursor Agent use embedded icons when the outer terminal supports Kitty graphics; Shunt falls back to glyphs otherwise and while running under tmux.
 
+## Where a new shell starts
+
+A new shell, and a new tab, starts in the directory the focused pane is in rather than the one the server was started in. Shunt asks the operating system where the pane's process is actually sitting, so this needs nothing from your shell.
+
+A shell that sends OSC 7 — fish and the system zsh on macOS do already, bash with `vte.sh` or a `PROMPT_COMMAND` — is believed ahead of the operating system, because it reports the path you typed while the operating system only ever reports the path it resolves to. A report from the far side of an ssh session names a directory that is not on this machine, and is ignored.
+
+The first shell of a session has no pane to have come from, and starts where `shunt` was run.
+
 ## Keyboard shortcuts
 
 Shunt intercepts the shortcuts below. Other keyboard input goes to the focused shell. `Ctrl-G` is the prefix key, so reaching readline's own `Ctrl-G` means pressing it twice.
