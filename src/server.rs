@@ -105,22 +105,9 @@ impl AttachedClient {
         capabilities: ClientCapabilities,
         output: SyncSender<ServerMessage>,
     ) -> io::Result<Self> {
-        let writer = FrameWriter {
-            buffer: Vec::new(),
-            output: output.clone(),
-        };
         let screen = Rect::new(0, 0, viewport.columns, viewport.rows);
-        // A fixed viewport never asks the backend how big the terminal is, which a server with no
-        // terminal of its own cannot answer. A fresh terminal also starts with empty buffers, so the
-        // first frame diffs against a blank screen, which is exactly what the new client is showing.
-        let terminal = Terminal::with_options(
-            CrosstermBackend::new(writer),
-            TerminalOptions {
-                viewport: Viewport::Fixed(screen),
-            },
-        )?;
         Ok(Self {
-            terminal,
+            terminal: surface(screen, output.clone())?,
             output,
             agent_icons: AgentIcons::for_client(capabilities),
             screen,
@@ -129,6 +116,45 @@ impl AttachedClient {
             presented_cursor: None,
         })
     }
+
+    /// Moves to the size the client now reports.
+    ///
+    /// The surface is rebuilt rather than resized in place, because `Terminal::resize` clears the
+    /// new viewport, and to work out how, it asks the backend how big the *real* terminal is. A
+    /// server has no terminal of its own to answer with: attached, the question happens to reach the
+    /// client's terminal through the controlling tty and quietly succeeds, but a server started in
+    /// the background writes to `/dev/null`, and once the terminal it was started from is gone there
+    /// is nothing left to ask. The call then fails, and the error takes the server, and every shell
+    /// it is holding, down with it.
+    ///
+    /// Rebuilding asks nothing. A fresh surface starts with empty buffers, so the next frame
+    /// repaints the whole screen, which is what a resize needs regardless.
+    fn resize(&mut self, screen: Rect) -> io::Result<()> {
+        self.terminal = surface(screen, self.output.clone())?;
+        self.screen = screen;
+        // The rebuilt surface has drawn nothing, so it is holding no cursor either.
+        self.presented_cursor = None;
+        Ok(())
+    }
+}
+
+/// A render surface fixed to the size the client reported. Nothing on the drawing path may ask the
+/// backend about a terminal the server does not have, and a fixed viewport is what keeps `draw` from
+/// asking.
+fn surface(
+    screen: Rect,
+    output: SyncSender<ServerMessage>,
+) -> io::Result<Terminal<CrosstermBackend<FrameWriter>>> {
+    let writer = FrameWriter {
+        buffer: Vec::new(),
+        output,
+    };
+    Terminal::with_options(
+        CrosstermBackend::new(writer),
+        TerminalOptions {
+            viewport: Viewport::Fixed(screen),
+        },
+    )
 }
 
 pub(crate) fn run(
@@ -555,9 +581,7 @@ fn handle_input(
             scheduler.request();
         }
         Event::Resize(columns, rows) => {
-            client.screen = Rect::new(0, 0, columns, rows);
-            client.terminal.resize(client.screen)?;
-            client.presented_cursor = None;
+            client.resize(Rect::new(0, 0, columns, rows))?;
             scheduler.request();
         }
         Event::FocusGained => {
@@ -750,21 +774,35 @@ mod tests {
     fn a_resize_event_resizes_the_render_surface() {
         let mut app = App::new(ViewportSize::new(29, 95), EventSender::disconnected())
             .expect("spawn initial shell");
-        let (mut client, _pending) = test_client();
+        let (mut client, pending) = test_client();
         let mut scheduler = PresentationScheduler::new(FRAME_INTERVAL);
 
-        handle_input(
-            Event::Resize(120, 40),
-            &mut app,
-            &mut client,
-            &mut scheduler,
-        )
-        .expect("handle resize");
+        // Growing and shrinking took different paths through the surface, so both are exercised.
+        for size in [(120, 40), (60, 20)] {
+            handle_input(
+                Event::Resize(size.0, size.1),
+                &mut app,
+                &mut client,
+                &mut scheduler,
+            )
+            .expect("handle resize");
 
-        assert_eq!(client.screen, Rect::new(0, 0, 120, 40));
-        // `terminal.size()` would ask the backend, which has no terminal behind it; the viewport is
-        // what the next frame actually renders into.
-        assert_eq!(client.terminal.get_frame().area(), Rect::new(0, 0, 120, 40));
+            let expected = Rect::new(0, 0, size.0, size.1);
+            assert_eq!(client.screen, expected);
+            // `terminal.size()` would ask the backend, which has no terminal behind it; the viewport
+            // is what the next frame actually renders into.
+            assert_eq!(client.terminal.get_frame().area(), expected);
+
+            // The surface still works afterwards, and repaints rather than diffing against a screen
+            // of the old size.
+            present(&mut app, &mut client, Instant::now()).expect("render after the resize");
+            assert!(
+                pending.try_iter().any(
+                    |message| matches!(message, ServerMessage::Output(bytes) if !bytes.is_empty())
+                ),
+                "a resized surface must still produce frames"
+            );
+        }
     }
 
     #[test]
