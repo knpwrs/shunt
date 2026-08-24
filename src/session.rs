@@ -107,6 +107,14 @@ impl ViewportSize {
     }
 }
 
+/// How a shell starts: where it opens, and how many lines of what scrolls off its top it keeps for
+/// the mouse to go back through.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ShellStart {
+    pub(crate) directory: Option<PathBuf>,
+    pub(crate) scrollback: usize,
+}
+
 const WRITE_CHUNK_SIZE: usize = 64;
 const WRITE_QUEUE_CAPACITY: usize = 256;
 
@@ -232,19 +240,19 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    /// Starts a shell in `directory`, or where the server itself is sitting when there is none to
-    /// start from.
+    /// Starts a shell where `start` says, or where the server itself is sitting when it names no
+    /// directory.
     pub(crate) fn spawn(
         id: SessionId,
         size: ViewportSize,
         events: EventSender,
-        directory: Option<PathBuf>,
+        start: ShellStart,
     ) -> io::Result<Self> {
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(size.as_pty())
             .map_err(|error| io::Error::other(error.to_string()))?;
-        let command = shell_command(directory);
+        let command = shell_command(start.directory);
 
         let mut reader = pair
             .master
@@ -274,7 +282,7 @@ impl Session {
         let parser = Arc::new(RwLock::new(vt100::Parser::new_with_callbacks(
             size.rows,
             size.cols,
-            0,
+            start.scrollback,
             TerminalCallbacks {
                 sender: reply_sender.clone(),
                 unusable: Arc::clone(&unusable),
@@ -382,7 +390,10 @@ impl Session {
             size: Cell::new(size),
         })
     }
+    /// Writing is how the keyboard reaches the shell, so it is also what ends a look back through
+    /// the history: the reply to a keystroke belongs at the bottom, where the eye is going anyway.
     pub(crate) fn write(&self, bytes: Vec<u8>) -> io::Result<()> {
+        self.scroll_to_bottom();
         match self.sender.try_send(bytes) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(_)) => {
@@ -504,6 +515,44 @@ impl Session {
         self.icon = icons::for_process(application);
         application.clone_into(&mut self.application);
         true
+    }
+
+    /// How far back through its history the pane is looking, in lines. Zero is the live view.
+    /// What is drawn reads this from the parser it already has open, rather than through here.
+    #[cfg(test)]
+    pub(crate) fn scrollback(&self) -> usize {
+        self.parser.read().screen().scrollback()
+    }
+
+    /// Moves the view back through the lines that have scrolled off the top, or forward again
+    /// towards the live ones, reporting whether it moved.
+    ///
+    /// A full-screen program owns the whole viewport and keeps no history behind it, so a pane on
+    /// the alternate screen has nothing to go back to and the wheel is left to it.
+    pub(crate) fn scroll(&self, lines: usize, back: bool) -> bool {
+        let mut parser = self.parser.write();
+        let screen = parser.screen_mut();
+        if screen.alternate_screen() {
+            return false;
+        }
+        let current = screen.scrollback();
+        let target = if back {
+            current.saturating_add(lines)
+        } else {
+            current.saturating_sub(lines)
+        };
+        screen.set_scrollback(target);
+        let moved = screen.scrollback() != current;
+        drop(parser);
+        if moved {
+            self.dirty.mark();
+        }
+        moved
+    }
+
+    /// Puts the pane back on the live rows, reporting whether it had been anywhere else.
+    fn scroll_to_bottom(&self) -> bool {
+        self.scroll(usize::MAX, false)
     }
 
     /// Where a pane opened from this one should start: what the shell last reported over OSC 7,
@@ -898,7 +947,10 @@ mod tests {
             SessionId::new(92),
             ViewportSize::new(10, 40),
             EventSender::disconnected(),
-            Some(expected.clone()),
+            ShellStart {
+                directory: Some(expected.clone()),
+                scrollback: 0,
+            },
         )
         .expect("spawn test shell");
 
@@ -915,7 +967,7 @@ mod tests {
             SessionId::new(93),
             ViewportSize::new(10, 40),
             EventSender::disconnected(),
-            None,
+            ShellStart::default(),
         )
         .expect("spawn test shell");
         session
@@ -957,12 +1009,109 @@ mod tests {
         );
     }
 
+    /// A pane holding a shell that says nothing of its own, so the test owns every byte the
+    /// terminal sees.
+    fn quiet_session(scrollback: usize) -> Session {
+        silence_spawned_shells();
+        Session::spawn(
+            SessionId::new(94),
+            ViewportSize::new(4, 20),
+            EventSender::disconnected(),
+            ShellStart {
+                directory: None,
+                scrollback,
+            },
+        )
+        .expect("spawn test shell")
+    }
+
+    fn print_lines(session: &Session, count: usize) {
+        let mut output = Vec::new();
+        for line in 0..count {
+            output.extend_from_slice(format!("line {line}\r\n").as_bytes());
+        }
+        session.parser.write().process(&output);
+    }
+
+    #[test]
+    fn the_view_goes_back_through_the_lines_that_scrolled_off_the_top() {
+        let session = quiet_session(100);
+        print_lines(&session, 20);
+        assert_eq!(session.scrollback(), 0, "a pane starts on the live rows");
+
+        assert!(session.scroll(3, true));
+        assert_eq!(session.scrollback(), 3);
+
+        assert!(session.scroll(1, false));
+        assert_eq!(session.scrollback(), 2);
+
+        session.scroll(usize::MAX, true);
+        let oldest = session.scrollback();
+        assert!(oldest > 2, "the whole history should be reachable");
+        assert!(
+            !session.scroll(10, true),
+            "the oldest line is as far back as it goes"
+        );
+        assert_eq!(session.scrollback(), oldest);
+    }
+
+    #[test]
+    fn a_pane_that_keeps_no_history_has_nowhere_to_go() {
+        let session = quiet_session(0);
+        print_lines(&session, 20);
+
+        assert!(!session.scroll(3, true));
+        assert_eq!(session.scrollback(), 0);
+    }
+
+    #[test]
+    fn typing_puts_the_pane_back_on_the_live_rows() {
+        let session = quiet_session(100);
+        print_lines(&session, 20);
+        session.scroll(5, true);
+        assert_eq!(session.scrollback(), 5);
+
+        session.write(b"x".to_vec()).expect("write to the shell");
+
+        assert_eq!(session.scrollback(), 0);
+    }
+
+    /// A full-screen program is given the whole viewport and nothing scrolls off it, so there is no
+    /// history behind it to go back to.
+    #[test]
+    fn the_alternate_screen_keeps_the_wheel_to_itself() {
+        let session = quiet_session(100);
+        print_lines(&session, 20);
+        session.parser.write().process(b"\x1b[?1049h");
+
+        assert!(!session.scroll(3, true));
+        assert_eq!(session.scrollback(), 0);
+
+        session.parser.write().process(b"\x1b[?1049l");
+        assert!(session.scroll(3, true), "and the history is still there");
+    }
+
+    #[test]
+    fn output_arriving_leaves_the_view_where_it_was_put() {
+        let session = quiet_session(100);
+        print_lines(&session, 20);
+        session.scroll(5, true);
+
+        print_lines(&session, 3);
+
+        assert_eq!(
+            session.scrollback(),
+            8,
+            "the lines being read should not slide up the screen"
+        );
+    }
+
     #[test]
     fn real_pty_osc_notification_requests_attention() {
         let (mut queue, events) = EventQueue::new();
         let id = SessionId::new(91);
-        let session =
-            Session::spawn(id, ViewportSize::new(10, 40), events, None).expect("spawn test shell");
+        let session = Session::spawn(id, ViewportSize::new(10, 40), events, ShellStart::default())
+            .expect("spawn test shell");
         session
             .write(b"printf '\\033]9;REAL_PTY\\007'\r".to_vec())
             .expect("write notification command");

@@ -10,6 +10,8 @@ pub(crate) const FILE_NAME: &str = "config.toml";
 /// Every binding Shunt ships with. Written as text so that the defaults and a user's file go through
 /// exactly one parser, and the documented spelling is the one that is tested.
 const DEFAULT_PREFIX: &str = "ctrl-g";
+/// Lines of history each pane keeps above its top row, for the mouse to scroll back through.
+const DEFAULT_SCROLLBACK: usize = 10_000;
 const DEFAULT_SELECT_MODIFIER: &str = "opt";
 const DEFAULT_BINDINGS: &[(&str, &[&str])] = &[
     ("new-shell", &["opt-n"]),
@@ -127,6 +129,13 @@ fn default_document() -> String {
          # a tab. A binding below on one of those keys takes that number away from the rail.\n\
          select-modifier = \"{DEFAULT_SELECT_MODIFIER}\"\n\n"
     ));
+    text.push_str(&format!(
+        "# The number of lines each pane remembers above its top row, for the wheel to scroll back\n\
+         # through. Zero keeps no history at all. A remembered line costs a cell for every column\n\
+         # of the pane, so a full 10000 lines of a 200-column pane is about 64MB, held by the\n\
+         # server until the pane closes.\n\
+         scrollback = {DEFAULT_SCROLLBACK}\n\n"
+    ));
     text.push_str(&format!("[prefix]\nkey = \"{DEFAULT_PREFIX}\"\n\n"));
 
     let width = DEFAULT_BINDINGS
@@ -168,6 +177,7 @@ fn default_document() -> String {
 pub(crate) struct Config {
     pub(crate) bindings: Bindings,
     pub(crate) theme: Theme,
+    pub(crate) scrollback: usize,
 }
 
 /// `deny_unknown_fields` throughout, so a misspelled action or colour is reported rather than
@@ -177,6 +187,8 @@ pub(crate) struct Config {
 struct ConfigFile {
     #[serde(default)]
     select_modifier: Option<String>,
+    #[serde(default)]
+    scrollback: Option<usize>,
     #[serde(default)]
     prefix: Option<PrefixFile>,
     #[serde(default)]
@@ -540,6 +552,7 @@ impl Config {
         Ok(Self {
             bindings: Bindings::new(prefix, entries, select_modifier),
             theme,
+            scrollback: file.scrollback.unwrap_or(DEFAULT_SCROLLBACK),
         })
     }
 }
@@ -701,6 +714,17 @@ mod tests {
     }
 
     #[test]
+    fn the_history_depth_can_be_changed() {
+        assert_eq!(Config::defaults().scrollback, DEFAULT_SCROLLBACK);
+        assert_eq!(load("scrollback = 250\n").expect("load").scrollback, 250);
+        assert_eq!(
+            load("scrollback = 0\n").expect("load").scrollback,
+            0,
+            "zero is how history is turned off"
+        );
+    }
+
+    #[test]
     fn the_prefix_can_be_changed() {
         let config = load("[prefix]\nkey = \"ctrl-b\"\n").expect("load");
 
@@ -808,6 +832,7 @@ mod tests {
 
         let defaults = Config::defaults();
         assert_eq!(parsed.theme, defaults.theme);
+        assert_eq!(parsed.scrollback, defaults.scrollback);
         assert_eq!(parsed.bindings.prefix(), defaults.bindings.prefix());
         assert_eq!(
             parsed.bindings.select_modifier(),
@@ -867,6 +892,7 @@ mod tests {
         assert!(document.contains("[prefix]"));
         assert!(document.contains("[keys]"));
         assert!(document.contains("[colors]"));
+        assert!(document.contains("scrollback = "));
         assert!(document.contains("prefix-d"));
     }
 

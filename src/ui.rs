@@ -31,6 +31,7 @@ const PICKER_MIN_WIDTH: u16 = 24;
 const PICKER_MIN_HEIGHT: u16 = 6;
 const PICKER_PROMPT: &str = " > ";
 const PICKER_CURRENT_GLYPH: &str = "●";
+const SCROLLBACK_GLYPH: &str = "▲";
 /// A frame around a single editable line: the line, and a border above and below it.
 const PROMPT_HEIGHT: u16 = 3;
 
@@ -171,6 +172,7 @@ pub(crate) fn render(
         let tab = app.active_tab();
         let parser = tab.sessions[tab.main_session].parser.read();
         render_terminal(frame, parser.screen(), main);
+        render_scrollback_marker(frame, &app.theme, parser.screen().scrollback(), main);
         if tab.focused_session_index() == tab.main_session {
             render_pane_title(
                 frame,
@@ -194,6 +196,7 @@ pub(crate) fn render(
             let tab = app.active_tab();
             let parser = tab.sessions[index].parser.read();
             render_terminal(frame, parser.screen(), drawer);
+            render_scrollback_marker(frame, &app.theme, parser.screen().scrollback(), drawer);
             if tab.focused_session_index() == index {
                 render_pane_title(frame, &app.theme, tab.sessions[index].name(), drawer);
             }
@@ -264,6 +267,28 @@ fn render_pane_title(frame: &mut Frame<'_>, theme: &Theme, name: Option<&str>, a
     );
 }
 
+/// How far back a pane is looking, drawn at its top right, opposite the pane name. A pane that has
+/// been scrolled has stopped following its shell, and nothing else on screen would say why.
+fn render_scrollback_marker(frame: &mut Frame<'_>, theme: &Theme, lines: usize, area: Rect) {
+    if lines == 0 || area.width == 0 || area.height == 0 {
+        return;
+    }
+    let label = format!(" {SCROLLBACK_GLYPH} {lines} ");
+    let width = u16::try_from(Line::from(label.as_str()).width()).unwrap_or(u16::MAX);
+    if width > area.width {
+        return;
+    }
+    frame.render_widget(
+        Paragraph::new(label).style(
+            Style::new()
+                .fg(theme.chrome)
+                .bg(theme.active)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Rect::new(area.right() - width, area.y, width, 1),
+    );
+}
+
 fn render_terminal(frame: &mut Frame<'_>, screen: &vt100::Screen, area: Rect) {
     frame.render_widget(
         PseudoTerminal::new(screen).cursor(Cursor::default().visibility(false)),
@@ -294,7 +319,8 @@ fn focused_cursor_position(area: Rect, app: &App) -> Option<Position> {
     };
     let parser = tab.sessions[index].parser.read();
     let screen = parser.screen();
-    if TerminalScreen::hide_cursor(screen) {
+    // The cursor sits on the live rows, which are not the ones being looked at.
+    if TerminalScreen::hide_cursor(screen) || screen.scrollback() > 0 {
         return None;
     }
     let (row, column) = TerminalScreen::cursor_position(screen);
@@ -1995,6 +2021,52 @@ mod tests {
             .collect();
         let labelled = (pane.x..end).all(|x| buffer[(x, pane.y)].bg == Theme::default().active);
         (text, labelled)
+    }
+
+    /// A pane that has been scrolled has stopped following its shell. The marker is the only thing
+    /// on screen that says so, and the cursor belongs to the rows that are no longer in view.
+    #[test]
+    fn a_pane_looking_back_says_how_far_and_gives_up_the_cursor() {
+        crate::session::silence_spawned_shells();
+        let app = App::new(ViewportSize::new(29, 95), EventSender::disconnected())
+            .expect("spawn shell for the scrollback marker test");
+        let mut output = Vec::new();
+        for line in 0..60 {
+            output.extend_from_slice(format!("line {line}\r\n").as_bytes());
+        }
+        app.active_tab().sessions[0].parser.write().process(&output);
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let mut targets = Vec::new();
+        let mut draw = |app: &App, targets: &mut Vec<HitTarget>| {
+            terminal
+                .draw(|frame| {
+                    *targets =
+                        render(frame, app, &AgentIcons::disabled(), Instant::now()).hit_targets
+                })
+                .unwrap()
+                .buffer
+                .clone()
+        };
+
+        let buffer = draw(&app, &mut targets);
+        let (main, _) = pane_areas(&targets);
+        assert_eq!(marker(&buffer, main), "     ", "a live pane shows nothing");
+
+        app.active_tab().sessions[0].scroll(5, true);
+        let buffer = draw(&app, &mut targets);
+
+        assert_eq!(marker(&buffer, main), " ▲ 5 ");
+        assert!(
+            !terminal.backend().cursor_visible(),
+            "the cursor sits on rows that are not being looked at"
+        );
+    }
+
+    /// The last few columns of a pane's first row, where the marker is drawn.
+    fn marker(buffer: &ratatui::buffer::Buffer, pane: Rect) -> String {
+        ((pane.right() - 5)..pane.right())
+            .map(|x| buffer[(x, pane.y)].symbol())
+            .collect()
     }
 
     fn pane_areas(targets: &[HitTarget]) -> (Rect, Option<Rect>) {

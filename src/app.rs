@@ -16,11 +16,13 @@ use crate::{
     picker::{PaneCandidate, PanePicker, PanePlacement, Selection},
     process::ProcessTracker,
     runtime::EventSender,
-    session::{Session, SessionId, ViewportSize},
+    session::{Session, SessionId, ShellStart, ViewportSize},
     ui::{HitTarget, contains},
 };
 
 pub(crate) const RAIL_WIDTH: u16 = 5;
+/// Lines a notch of the wheel moves a pane through its history.
+const SCROLL_LINES: usize = 3;
 const DEFAULT_DRAWER_WIDTH: u16 = 40;
 const MIN_PANE_WIDTH: u16 = 20;
 const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(400);
@@ -121,9 +123,9 @@ impl Tab {
         id: SessionId,
         size: ViewportSize,
         events: EventSender,
-        directory: Option<PathBuf>,
+        start: ShellStart,
     ) -> io::Result<Self> {
-        let session = Session::spawn(id, size, events, directory)?;
+        let session = Session::spawn(id, size, events, start)?;
         Ok(Self {
             title: format!("{number} {}", session.label),
             sessions: vec![session],
@@ -380,6 +382,8 @@ pub(crate) struct App {
     picker: Option<PanePicker>,
     bindings: Bindings,
     pub(crate) theme: Theme,
+    /// Lines of history each new pane keeps, from the configuration.
+    scrollback: usize,
 }
 
 impl App {
@@ -411,6 +415,7 @@ impl App {
             picker: None,
             bindings: config.bindings,
             theme: config.theme,
+            scrollback: config.scrollback,
         };
         app.add_tab(size)?;
         Ok(app)
@@ -1107,15 +1112,9 @@ impl App {
     }
 
     pub(crate) fn add_tab(&mut self, size: ViewportSize) -> io::Result<()> {
-        let directory = self.focused_directory();
+        let start = self.shell_start();
         let id = self.take_session_id();
-        let tab = Tab::new(
-            self.next_tab_number,
-            id,
-            size,
-            self.events.clone(),
-            directory,
-        )?;
+        let tab = Tab::new(self.next_tab_number, id, size, self.events.clone(), start)?;
         self.next_tab_number += 1;
         self.tabs.push(tab);
         self.active_tab = self.tabs.len() - 1;
@@ -1123,13 +1122,12 @@ impl App {
     }
 
     pub(crate) fn add_session(&mut self, size: ViewportSize) -> io::Result<()> {
-        let directory = self.focused_directory();
+        let start = self.shell_start();
         let id = self.take_session_id();
         let events = self.events.clone();
         let tab = &mut self.tabs[self.active_tab];
         let previous_main = tab.main_session;
-        tab.sessions
-            .push(Session::spawn(id, size, events, directory)?);
+        tab.sessions.push(Session::spawn(id, size, events, start)?);
         let index = tab.sessions.len() - 1;
         if tab.drawer_open {
             tab.select_drawer(index);
@@ -1140,6 +1138,15 @@ impl App {
             tab.select_main(index);
         }
         Ok(())
+    }
+
+    /// How the next pane starts: wherever the focused one is, keeping the history depth the
+    /// configuration asks for.
+    fn shell_start(&self) -> ShellStart {
+        ShellStart {
+            directory: self.focused_directory(),
+            scrollback: self.scrollback,
+        }
     }
 
     /// Where a new pane should start: wherever the focused one is. The very first pane of a
@@ -1461,6 +1468,18 @@ impl App {
         }
     }
 
+    /// The pane on screen under the pointer, if it is over one.
+    fn pane_under(&self, x: u16, y: u16, targets: &[HitTarget]) -> Option<usize> {
+        let tab = self.active_tab();
+        targets.iter().find_map(|target| match target {
+            HitTarget::MainPane { area } if contains(*area, x, y) => Some(tab.main_session),
+            HitTarget::DrawerPane { area } if contains(*area, x, y) && self.drawer_is_visible() => {
+                tab.drawer_session
+            }
+            _ => None,
+        })
+    }
+
     fn scroll(&mut self, x: u16, y: u16, targets: &[HitTarget], forward: bool) {
         let over_tab_strip = targets.iter().any(|target| {
             matches!(target, HitTarget::TabStrip { .. }) && contains(target.area(), x, y)
@@ -1471,6 +1490,13 @@ impl App {
             } else {
                 self.active_tab = self.active_tab.saturating_sub(1);
             }
+            return;
+        }
+
+        if let Some(index) = self.pane_under(x, y, targets) {
+            // The wheel belongs to the pane it is over, focused or not: looking back through a
+            // shell in the drawer should not take the keyboard away from the one being typed in.
+            self.tabs[self.active_tab].sessions[index].scroll(SCROLL_LINES, !forward);
             return;
         }
 
@@ -2341,6 +2367,86 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    fn pane_targets() -> [HitTarget; 2] {
+        [
+            HitTarget::MainPane {
+                area: Rect::new(0, 0, 55, 29),
+            },
+            HitTarget::DrawerPane {
+                area: Rect::new(60, 0, 40, 29),
+            },
+        ]
+    }
+
+    fn print_lines(app: &App, index: usize, count: usize) {
+        let mut output = Vec::new();
+        for line in 0..count {
+            output.extend_from_slice(format!("line {line}\r\n").as_bytes());
+        }
+        app.active_tab().sessions[index]
+            .parser
+            .write()
+            .process(&output);
+    }
+
+    #[test]
+    fn the_wheel_over_a_pane_goes_back_through_its_history() {
+        let mut app = test_app();
+        print_lines(&app, 0, 60);
+        let targets = pane_targets();
+
+        wheel(&mut app, &targets, MouseEventKind::ScrollUp, 20, 10);
+        assert_eq!(app.active_tab().sessions[0].scrollback(), SCROLL_LINES);
+
+        wheel(&mut app, &targets, MouseEventKind::ScrollUp, 20, 10);
+        assert_eq!(app.active_tab().sessions[0].scrollback(), SCROLL_LINES * 2);
+
+        wheel(&mut app, &targets, MouseEventKind::ScrollDown, 20, 10);
+        assert_eq!(app.active_tab().sessions[0].scrollback(), SCROLL_LINES);
+    }
+
+    /// The wheel belongs to whichever pane it is over, and the keyboard stays where it was.
+    #[test]
+    fn the_wheel_over_the_drawer_leaves_the_main_pane_alone() {
+        let mut app = test_app();
+        app.add_session(MAIN_SIZE).expect("spawn a second shell");
+        app.active_tab_mut().drawer_open = true;
+        app.active_tab_mut().drawer_session = Some(0);
+        app.active_tab_mut().focus = PaneFocus::Main;
+        print_lines(&app, 0, 60);
+        print_lines(&app, 1, 60);
+        let targets = pane_targets();
+
+        wheel(&mut app, &targets, MouseEventKind::ScrollUp, 70, 10);
+
+        assert_eq!(app.active_tab().sessions[0].scrollback(), SCROLL_LINES);
+        assert_eq!(app.active_tab().sessions[1].scrollback(), 0);
+        assert_eq!(app.active_tab().focused_session_index(), 1);
+    }
+
+    #[test]
+    fn the_wheel_over_the_rail_still_changes_shells_rather_than_scrolling_one() {
+        let mut app = app_with_three_shells();
+        print_lines(&app, app.active_tab().main_session, 60);
+        let targets = session_rail_target();
+
+        wheel(&mut app, &targets, MouseEventKind::ScrollUp, 97, 10);
+
+        assert_eq!(app.active_tab().main_session, 1);
+        assert_eq!(app.active_tab().sessions[1].scrollback(), 0);
+    }
+
+    fn session_rail_target() -> [HitTarget; 1] {
+        [HitTarget::SessionRail {
+            area: Rect::new(95, 0, 5, 30),
+        }]
+    }
+
+    fn wheel(app: &mut App, targets: &[HitTarget], kind: MouseEventKind, column: u16, row: u16) {
+        app.handle_mouse(mouse(kind, column, row), targets, MAIN_SIZE, MAIN_SIZE, 100)
+            .expect("handle the wheel");
     }
 
     #[test]

@@ -153,6 +153,14 @@ A shell that sends OSC 7 — fish and the system zsh on macOS do already, bash w
 
 The first shell of a session has no pane to have come from, and starts where `shunt` was run.
 
+## Scrollback
+
+Scroll the wheel over a pane to go back through what has left the top of it. The pane it is over is the pane that moves, focused or not, so reading back through a shell in the drawer does not take the keyboard away from the one you are typing in. A marker at the top right of the pane says how many lines back you are looking, since a pane that has stopped following its shell otherwise looks like one with nothing to say. Typing puts it back on the live rows.
+
+A full-screen program — an editor, a pager, `htop` — is given the whole pane and nothing scrolls off it, so there is no history behind it and the wheel is left alone there.
+
+Panes remember 10000 lines by default; `scrollback` in the configuration changes that, and `0` turns it off. A remembered line costs a cell for every column of the pane, so a full 10000 lines of a 200-column pane is about 64MB, held by the server until the pane closes.
+
 ## Keyboard shortcuts
 
 Shunt intercepts the shortcuts below. Other keyboard input goes to the focused shell. `Ctrl-G` is the prefix key, so reaching readline's own `Ctrl-G` means pressing it twice.
@@ -181,6 +189,7 @@ Hold `Option` to show the rail numbers and the key each tab answers to. When the
 - Click a tab or rail icon to select it.
 - Click either `+` control to create a tab or shell.
 - Click a pane to focus its shell.
+- Scroll over a pane to go back through its history.
 - Drag tabs or rail icons to reorder them.
 - Drag the drawer border to resize it.
 - Double-click the rail to toggle the drawer.
