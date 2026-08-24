@@ -432,21 +432,37 @@ pub(crate) fn attention_is_visible(app: &App, screen: Rect) -> bool {
     false
 }
 
+/// How far a breath carries a surface towards the attention colour, at the bottom and the top of
+/// it. A tab is lettered in the dark ink the accents were picked for, so it goes bright and stays
+/// bright enough to read against for the whole breath. A rail item carries the running program's
+/// own colour, which is light and not ours to change, so it only ever takes a tint.
+const TAB_PULSE: Pulse = Pulse(0.75, 1.0);
+const RAIL_PULSE: Pulse = Pulse(0.10, 0.34);
+
+#[derive(Clone, Copy)]
+struct Pulse(f64, f64);
+
 fn attention_background(
     base: Color,
     since: Instant,
     now: Instant,
     animated: bool,
     theme: &Theme,
+    pulse: Pulse,
 ) -> Color {
     const PERIOD: Duration = Duration::from_millis(1_600);
+    let Pulse(quietest, loudest) = pulse;
     let wave = if animated {
         let phase = now.saturating_duration_since(since).as_secs_f64() / PERIOD.as_secs_f64();
         0.5 + 0.5 * (phase * std::f64::consts::TAU).cos()
     } else {
         1.0
     };
-    blend_rgb(base, theme.attention, 0.45 + 0.55 * wave)
+    blend_rgb(
+        base,
+        theme.attention,
+        quietest + (loudest - quietest) * wave,
+    )
 }
 
 fn blend_rgb(base: Color, target: Color, amount: f64) -> Color {
@@ -519,6 +535,7 @@ fn render_tabs(frame: &mut Frame<'_>, app: &App, area: Rect, now: Instant) -> Ve
                 now,
                 app.terminal_focused(),
                 &app.theme,
+                TAB_PULSE,
             )
         });
         let editing = matches!(renaming, Some((tab, _)) if tab == index);
@@ -532,15 +549,23 @@ fn render_tabs(frame: &mut Frame<'_>, app: &App, area: Rect, now: Instant) -> Ve
                 .fg(app.theme.canvas)
                 .bg(app.theme.drag)
                 .add_modifier(Modifier::BOLD)
+        } else if let Some(background) = attention {
+            // A tab that is calling is bright for the whole of its breath, so it takes the dark
+            // ink whether it is the selected tab or not; the grey it used to keep was all but
+            // invisible against the colour behind it. Weight is what still tells the two apart.
+            let style = Style::new().fg(app.theme.chrome).bg(background);
+            if selected {
+                style.add_modifier(Modifier::BOLD)
+            } else {
+                style
+            }
         } else if selected {
             Style::new()
                 .fg(app.theme.chrome)
-                .bg(attention.unwrap_or(app.theme.active))
+                .bg(app.theme.active)
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::new()
-                .fg(app.theme.muted)
-                .bg(attention.unwrap_or(app.theme.chrome))
+            Style::new().fg(app.theme.muted).bg(app.theme.chrome)
         };
         let line = if let Some((_, buffer)) = renaming.filter(|(tab, _)| *tab == index) {
             Line::from(vec![
@@ -677,6 +702,7 @@ fn render_rail(
                 now,
                 app.terminal_focused(),
                 &app.theme,
+                RAIL_PULSE,
             )
         });
         let agent = icon
@@ -1718,9 +1744,12 @@ mod tests {
         let bright = terminal
             .draw(|frame| targets = render(frame, &app, &AgentIcons::disabled(), now).hit_targets)
             .unwrap();
+        let theme = Theme::default();
+        let Pulse(quietest, loudest) = RAIL_PULSE;
         assert_eq!(
             rail_item_background(bright.buffer, &targets, 0),
-            Theme::default().attention
+            blend_rgb(theme.rail, theme.attention, loudest),
+            "a rail item only ever takes a tint, so the program's own icon stays readable on it"
         );
         let tab = targets
             .iter()
@@ -1729,7 +1758,8 @@ mod tests {
                 _ => None,
             })
             .expect("first tab target");
-        assert_eq!(bright.buffer[(tab.x, tab.y)].bg, Theme::default().attention);
+        assert_eq!(bright.buffer[(tab.x, tab.y)].bg, theme.attention);
+        assert_eq!(bright.buffer[(tab.x, tab.y)].fg, theme.chrome);
 
         let dim = terminal
             .draw(|frame| {
@@ -1744,12 +1774,91 @@ mod tests {
             .unwrap();
         assert_eq!(
             rail_item_background(dim.buffer, &targets, 0),
-            blend_rgb(Theme::default().rail, Theme::default().attention, 0.45)
+            blend_rgb(theme.rail, theme.attention, quietest)
         );
         assert_ne!(
             rail_item_background(dim.buffer, &targets, 0),
-            Theme::default().attention
+            blend_rgb(theme.rail, theme.attention, loudest)
         );
+        // The tab breathes between the accent it is selected in and the one calling it, and never
+        // down into the ground, which is what used to swallow its lettering.
+        assert_eq!(
+            dim.buffer[(tab.x, tab.y)].bg,
+            blend_rgb(theme.active, theme.attention, TAB_PULSE.0)
+        );
+        assert_eq!(dim.buffer[(tab.x, tab.y)].fg, theme.chrome);
+    }
+
+    /// WCAG relative luminance, so the tab bar can be held to a number rather than to an opinion.
+    fn luminance(color: Color) -> f64 {
+        let Color::Rgb(red, green, blue) = color else {
+            panic!("the theme is written in RGB triples");
+        };
+        let channel = |value: u8| {
+            let value = f64::from(value) / 255.0;
+            if value <= 0.03928 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(red) + 0.7152 * channel(green) + 0.0722 * channel(blue)
+    }
+
+    fn contrast(one: Color, other: Color) -> f64 {
+        let (one, other) = (luminance(one), luminance(other));
+        (one.max(other) + 0.05) / (one.min(other) + 0.05)
+    }
+
+    /// Every state a tab can be drawn in, at both ends of the attention breath. A pulsing tab used
+    /// to letter itself in grey on a colour of much the same lightness, which left the title all
+    /// but unreadable for the half of every breath it spent at the loud end.
+    #[test]
+    fn a_tab_is_legible_in_every_state_it_is_drawn_in() {
+        const AA: f64 = 4.5;
+        let mut app = App::new(ViewportSize::new(29, 95), EventSender::disconnected())
+            .expect("spawn shell for the tab legibility test");
+        app.add_tab(ViewportSize::new(29, 95))
+            .expect("spawn a second tab");
+        app.add_tab(ViewportSize::new(29, 95))
+            .expect("spawn a third tab");
+        let now = Instant::now();
+        // Tab 1 is left quiet, and tab 2 is the selected one, so a single frame covers a plain
+        // tab, a calling one, the selected one, and the selected one calling.
+        app.tabs[0].sessions[0].mark_attention(now);
+        app.tabs[2].sessions[0].mark_attention(now);
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let mut targets = Vec::new();
+
+        // A quarter of the period apart, so the breath is sampled at both ends and in between.
+        for offset in [0, 400, 800, 1_200] {
+            let frame = now + Duration::from_millis(offset);
+            let buffer = terminal
+                .draw(|drawn| {
+                    targets = render(drawn, &app, &AgentIcons::disabled(), frame).hit_targets;
+                })
+                .unwrap()
+                .buffer
+                .clone();
+
+            for target in &targets {
+                let HitTarget::Tab { index, area } = target else {
+                    continue;
+                };
+                for x in area.x..area.right() {
+                    let cell = &buffer[(x, area.y)];
+                    if cell.symbol().trim().is_empty() {
+                        continue;
+                    }
+                    let ratio = contrast(cell.fg, cell.bg);
+                    assert!(
+                        ratio >= AA,
+                        "tab {index} at {offset}ms writes '{}' at {ratio:.2}:1",
+                        cell.symbol()
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -1760,6 +1869,14 @@ mod tests {
         app.active_tab().sessions[0].mark_attention(now);
         app.set_terminal_focused(false, now);
 
+        let loudest = attention_background(
+            Theme::default().rail,
+            now,
+            now,
+            true,
+            &Theme::default(),
+            RAIL_PULSE,
+        );
         assert_eq!(
             attention_background(
                 Theme::default().rail,
@@ -1767,8 +1884,10 @@ mod tests {
                 now + Duration::from_millis(800),
                 app.terminal_focused(),
                 &Theme::default(),
+                RAIL_PULSE,
             ),
-            Theme::default().attention
+            loudest,
+            "an unwatched pulse holds at the loudest point of its breath"
         );
         assert!(attention_is_visible(&app, Rect::new(0, 0, 100, 30)));
     }
