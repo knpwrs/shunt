@@ -71,17 +71,30 @@ pub(crate) struct Theme {
 
 impl Default for Theme {
     fn default() -> Self {
+        // Catppuccin Mocha. The three surfaces are its own Mantle, Base and Surface0, so the
+        // panes sit on the ground the palette was drawn for and the furniture steps away from it.
+        // Mauve marks what is selected, peach what is calling, teal what is moving.
         Self {
-            canvas: Color::Rgb(10, 12, 16),
-            chrome: Color::Rgb(20, 24, 31),
-            rail: Color::Rgb(29, 35, 45),
-            active: Color::Rgb(119, 158, 201),
-            attention: Color::Rgb(214, 105, 82),
-            rail_role_border: Color::Rgb(151, 202, 255),
-            drag: Color::Rgb(230, 183, 92),
-            drag_surface: Color::Rgb(65, 55, 36),
-            text: Color::Rgb(218, 224, 232),
-            muted: Color::Rgb(105, 116, 132),
+            // Base
+            canvas: Color::Rgb(30, 30, 46),
+            // Mantle
+            chrome: Color::Rgb(24, 24, 37),
+            // Surface0
+            rail: Color::Rgb(49, 50, 68),
+            // Mauve
+            active: Color::Rgb(203, 166, 247),
+            // Peach
+            attention: Color::Rgb(250, 179, 135),
+            // Lavender
+            rail_role_border: Color::Rgb(180, 190, 254),
+            // Teal
+            drag: Color::Rgb(148, 226, 213),
+            // Surface1
+            drag_surface: Color::Rgb(69, 71, 90),
+            // Text
+            text: Color::Rgb(205, 214, 244),
+            // Overlay2
+            muted: Color::Rgb(147, 153, 178),
         }
     }
 }

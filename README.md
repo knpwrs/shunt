@@ -88,6 +88,12 @@ Shunt reads `$XDG_CONFIG_HOME/shunt/config.toml`, falling back to `~/.config/shu
 # a tab. A binding below on one of those keys takes that number away from the rail.
 select-modifier = "opt"
 
+# The number of lines each pane remembers above its top row, for the wheel to scroll back
+# through. Zero keeps no history at all. A remembered line costs a cell for every column
+# of the pane, so a full 10000 lines of a 200-column pane is about 64MB, held by the
+# server until the pane closes.
+scrollback = 10000
+
 [prefix]
 key = "ctrl-g"
 
@@ -109,16 +115,16 @@ pane-picker    = "opt-p"
 detach         = "prefix-d"
 
 [colors]
-canvas           = "#0a0c10"
-chrome           = "#14181f"
-rail             = "#1d232d"
-active           = "#779ec9"
-attention        = "#d66952"
-rail-role-border = "#97caff"
-drag             = "#e6b75c"
-drag-surface     = "#413724"
-text             = "#dae0e8"
-muted            = "#697484"
+canvas           = "#1e1e2e"
+chrome           = "#181825"
+rail             = "#313244"
+active           = "#cba6f7"
+attention        = "#fab387"
+rail-role-border = "#b4befe"
+drag             = "#94e2d5"
+drag-surface     = "#45475a"
+text             = "#cdd6f4"
+muted            = "#9399b2"
 ```
 
 A key is modifiers and a key name joined by `-` or `+`: `opt-n`, `ctrl-g`, `alt+,`, `opt-shift-[`, `opt-left`, `opt-f4`. `opt` also answers to `option`, `alt`, and `meta`. Writing the capital letter means the same as naming shift, so `opt-N` and `opt-shift-n` are one binding. Prefixing a key with `prefix-` puts it behind the prefix key.
